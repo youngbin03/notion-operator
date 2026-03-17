@@ -1,0 +1,25 @@
+{
+  "name": "notion-ai",
+  "private": true,
+  "version": "0.0.1",
+  "packageManager": "pnpm@9.0.0",
+  "engines": {
+    "node": ">=22.0.0",
+    "pnpm": ">=9.0.0"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel --filter './packages/*' dev",
+    "dev:server": "pnpm --filter @notion-ai/server dev",
+    "dev:extension": "pnpm --filter @notion-ai/extension dev",
+    "build": "pnpm --filter @notion-ai/shared build && pnpm --parallel --filter '@notion-ai/server' --filter '@notion-ai/extension' build",
+    "build:shared": "pnpm --filter @notion-ai/shared build",
+    "build:server": "pnpm --filter @notion-ai/server build",
+    "build:extension": "pnpm --filter @notion-ai/extension build",
+    "type-check": "pnpm --parallel --filter './packages/*' type-check",
+    "lint": "pnpm --parallel --filter './packages/*' lint",
+    "clean": "pnpm --parallel --filter './packages/*' clean && rm -rf node_modules"
+  },
+  "devDependencies": {
+    "typescript": "^5.4.5"
+  }
+}
