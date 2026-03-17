@@ -3,6 +3,10 @@ import tailwindcss from '@tailwindcss/vite';
 
 export default defineConfig({
   modules: ['@wxt-dev/module-react'],
+  // WXT dev 서버를 3002로 변경 (백엔드 API 서버 3000과 충돌 방지)
+  dev: {
+    server: { port: 3002 },
+  },
   manifest: {
     name: 'Meeting Notes for Notion',
     permissions: ['sidePanel', 'tabs', 'storage', 'scripting'],

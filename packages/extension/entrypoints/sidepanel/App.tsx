@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranscriptStore } from '../../src/store/index';
-import type { TranscriptSegment } from '@notion-ai/shared';
+import type { TranscriptSegment, ActionResult } from '@notion-ai/shared';
+import { NotionConnect } from './components/NotionConnect';
+
+const SERVER_URL = 'http://localhost:3000';
 
 // ── 화자 팔레트 ─────────────────────────────────────────────────
 const PALETTE = [
@@ -54,6 +57,89 @@ function RecDot() {
   );
 }
 
+// ── 저장 결과 패널 ──────────────────────────────────────────────
+function SaveResult({
+  pageUrl,
+  actions,
+  summary,
+  onClose,
+}: {
+  pageUrl?: string;
+  actions: ActionResult[];
+  summary: string;
+  onClose: () => void;
+}) {
+  return (
+    <div className="flex flex-col gap-3 px-3 py-3">
+      {/* 회의록 링크 */}
+      {pageUrl ? (
+        <a
+          href={pageUrl}
+          target="_blank"
+          rel="noreferrer"
+          className="flex items-center gap-2 px-3 py-2.5 rounded-lg
+                     bg-indigo-50 dark:bg-indigo-900/30
+                     border border-indigo-200 dark:border-indigo-700
+                     text-xs font-semibold text-indigo-700 dark:text-indigo-300
+                     hover:bg-indigo-100 dark:hover:bg-indigo-900/50 transition-colors"
+        >
+          <span>📝</span>
+          <span className="flex-1 truncate">Notion 회의록 열기</span>
+          <span className="shrink-0 opacity-60">↗</span>
+        </a>
+      ) : (
+        <p className="text-xs text-amber-600 dark:text-amber-400 px-1">
+          ⚠️ 회의록 페이지 URL을 받지 못했습니다
+        </p>
+      )}
+
+      {/* 실행된 액션 목록 */}
+      {actions.length > 0 && (
+        <div className="flex flex-col gap-1">
+          <p className="text-[10px] font-semibold uppercase tracking-widest text-gray-400 dark:text-gray-500 px-0.5">
+            실행된 작업
+          </p>
+          {actions.map((a, i) => (
+            <div
+              key={i}
+              className={[
+                'flex items-start gap-2 px-2.5 py-1.5 rounded-md text-[11px]',
+                a.status === 'ok'
+                  ? 'bg-green-50 dark:bg-green-900/20 text-green-700 dark:text-green-300'
+                  : 'bg-red-50 dark:bg-red-900/20 text-red-700 dark:text-red-300',
+              ].join(' ')}
+            >
+              <span className="shrink-0 mt-0.5">{a.status === 'ok' ? '✓' : '✗'}</span>
+              <span className="flex-1 break-words">{a.detail}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* AI 요약 */}
+      {summary && (
+        <div className="px-2.5 py-2 rounded-md bg-gray-50 dark:bg-gray-800/60">
+          <p className="text-[10px] font-semibold uppercase tracking-widest text-gray-400 mb-1">
+            AI 요약
+          </p>
+          <p className="text-[12px] text-gray-600 dark:text-gray-300 leading-relaxed whitespace-pre-line">
+            {summary}
+          </p>
+        </div>
+      )}
+
+      <button
+        onClick={onClose}
+        className="w-full py-2 rounded-lg text-xs font-semibold
+                   bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300
+                   hover:bg-gray-200 dark:hover:bg-gray-700 transition-colors"
+      >
+        닫기
+      </button>
+    </div>
+  );
+}
+
 // ── 메인 앱 ────────────────────────────────────────────────────
 export default function App() {
   const {
@@ -62,9 +148,16 @@ export default function App() {
     addOrUpdateSegment, clearSegments,
   } = useTranscriptStore();
 
-  const [error, setError] = useState<string | null>(null);
-  const scrollRef  = useRef<HTMLDivElement>(null);
-  const tickRef    = useRef<ReturnType<typeof setInterval> | null>(null);
+  const [error, setError]       = useState<string | null>(null);
+  const [saving, setSaving]     = useState(false);
+  const [saveResult, setSaveResult] = useState<{
+    pageUrl?: string;
+    actions: ActionResult[];
+    summary: string;
+  } | null>(null);
+
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const tickRef   = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // 마운트: 캐시된 Notion 페이지 ID 조회
   useEffect(() => {
@@ -128,6 +221,7 @@ export default function App() {
   // ── 녹음 시작 ──────────────────────────────────────────────────
   const startRecording = useCallback(async () => {
     setError(null);
+    setSaveResult(null);
     clearSegments();
     setElapsed(0);
 
@@ -151,14 +245,75 @@ export default function App() {
     }, 1000);
   }, [clearSegments, setElapsed, setRecording]);
 
-  // ── 회의 종료 & 저장 ───────────────────────────────────────────
+  // ── 회의 종료 & 노션에 저장 ─────────────────────────────────────
   const handleSave = async () => {
     await stopRecording();
-    // TODO: AI 요약 + Notion 저장
-    console.log('[sidepanel] 저장 트리거', segments.length, '세그먼트');
+    setSaving(true);
+    setError(null);
+
+    try {
+      // USE_OAUTH=true 시 JWT 포함
+      const { notionJwt } = await chrome.storage.local.get('notionJwt') as { notionJwt?: string };
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (notionJwt) headers['Authorization'] = `Bearer ${notionJwt}`;
+
+      const res = await fetch(`${SERVER_URL}/api/meetings/process`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          transcriptSegments: segments,
+          notionPageId,
+          workspaceConfig: {},
+        }),
+      });
+
+      const data = await res.json() as {
+        ok: boolean;
+        pageUrl?: string;
+        actions?: ActionResult[];
+        summary?: string;
+        error?: string;
+      };
+
+      if (data.ok) {
+        setSaveResult({
+          pageUrl: data.pageUrl,
+          actions: data.actions ?? [],
+          summary: data.summary ?? '',
+        });
+      } else {
+        setError(data.error ?? 'AI 회의록 생성 실패');
+      }
+    } catch (err) {
+      setError(`서버 연결 실패: ${String(err)}`);
+    } finally {
+      setSaving(false);
+    }
   };
 
-  const canSave = segments.length > 0 && !!notionPageId;
+  const canSave = segments.length > 0 && !!notionPageId && !saving;
+
+  // ── 저장 완료 화면 ──────────────────────────────────────────────
+  if (saveResult) {
+    return (
+      <div className="flex flex-col h-screen bg-white dark:bg-gray-950 text-gray-900 dark:text-gray-100">
+        <header className="shrink-0 flex items-center gap-2 px-3 py-2.5
+                           border-b border-gray-200 dark:border-gray-800 bg-white dark:bg-gray-950">
+          <span className="text-[11px] font-semibold uppercase tracking-widest text-emerald-600 dark:text-emerald-400">
+            ✓ 저장 완료
+          </span>
+        </header>
+        <div className="flex-1 overflow-y-auto">
+          <SaveResult
+            pageUrl={saveResult.pageUrl}
+            actions={saveResult.actions}
+            summary={saveResult.summary}
+            onClose={() => { setSaveResult(null); clearSegments(); }}
+          />
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex flex-col h-screen bg-white dark:bg-gray-950 text-gray-900 dark:text-gray-100">
@@ -190,6 +345,8 @@ export default function App() {
             </span>
           )}
         </div>
+
+        <NotionConnect />
 
         {isRecording ? (
           <button
@@ -252,7 +409,11 @@ export default function App() {
           <button
             onClick={handleSave}
             disabled={!canSave}
-            title={!notionPageId ? 'Notion 페이지를 먼저 열어주세요' : ''}
+            title={
+              !notionPageId ? 'Notion 페이지를 먼저 열어주세요'
+              : saving ? 'AI가 처리 중입니다…'
+              : ''
+            }
             className={[
               'w-full py-2 rounded-lg text-xs font-semibold transition-colors shadow-sm',
               canSave
@@ -260,7 +421,11 @@ export default function App() {
                 : 'bg-gray-200 dark:bg-gray-800 text-gray-400 dark:text-gray-500 cursor-not-allowed',
             ].join(' ')}
           >
-            {isRecording ? '⏹ 회의 종료 & 노션에 저장' : '📝 노션에 저장'}
+            {saving
+              ? '🤖 AI가 회의록을 생성하고 있습니다…'
+              : isRecording
+                ? '⏹ 회의 종료 & 노션에 저장'
+                : '📝 노션에 저장'}
           </button>
         ) : (
           <p className="text-[11px] text-center text-gray-400 dark:text-gray-500">

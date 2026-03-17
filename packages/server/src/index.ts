@@ -1,7 +1,22 @@
 import { Hono } from 'hono';
+import { cors } from 'hono/cors';
+import { serve } from '@hono/node-server';
 import { createDeepgramProxy } from './deepgram-proxy.js';
+import meetings from './routes/meetings.js';
+import auth from './routes/auth.js';
+import { authMiddleware } from './middleware/auth.js';
 
 const app = new Hono();
+
+// Extension(chrome-extension://)에서 오는 요청 허용
+app.use('*', cors({ origin: '*' }));
+
+// OAuth 라우트 (인증 불필요)
+app.route('/auth', auth);
+
+// 회의 처리 API (USE_OAUTH=true 시 JWT 검증)
+app.use('/api/meetings/*', authMiddleware);
+app.route('/api/meetings', meetings);
 
 app.get('/', (c) => {
   return c.json({ ok: true, message: 'notion-ai server' });
@@ -16,9 +31,7 @@ const wsPort = Number(process.env['WS_PORT'] ?? 3001);
 
 createDeepgramProxy(wsPort);
 
-export default {
-  port,
-  fetch: app.fetch,
-};
+// Node.js에서 Hono 실행 (@hono/node-server 어댑터 사용)
+serve({ fetch: app.fetch, port });
 
 console.log(`Server running on http://localhost:${port}`);

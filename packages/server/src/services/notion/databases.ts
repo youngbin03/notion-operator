@@ -14,11 +14,33 @@ export interface DatabaseQueryResponse {
   has_more: boolean;
 }
 
+export interface DatabaseFetchResponse {
+  id: string;
+  url: string;
+  data_sources?: Array<{ id: string; [key: string]: unknown }>;
+  [key: string]: unknown;
+}
+
+export async function getDatabase(databaseId: string): Promise<DatabaseFetchResponse> {
+  return notionFetch<DatabaseFetchResponse>(`/databases/${databaseId}`);
+}
+
 export async function queryDatabase(
   databaseId: string,
   filter?: Record<string, unknown>,
 ): Promise<DatabaseQueryResponse> {
   return notionFetch<DatabaseQueryResponse>(`/databases/${databaseId}/query`, {
+    method: 'POST',
+    body: JSON.stringify(filter ? { filter } : {}),
+  });
+}
+
+/** 최신 API: data_source_id 기준으로 row 쿼리 */
+export async function queryDataSource(
+  dataSourceId: string,
+  filter?: Record<string, unknown>,
+): Promise<DatabaseQueryResponse> {
+  return notionFetch<DatabaseQueryResponse>(`/data_sources/${dataSourceId}/query`, {
     method: 'POST',
     body: JSON.stringify(filter ? { filter } : {}),
   });
@@ -32,6 +54,20 @@ export async function createDatabaseItem(
     method: 'POST',
     body: JSON.stringify({
       parent: { type: 'database_id', database_id: databaseId },
+      properties,
+    }),
+  });
+}
+
+/** 최신 API: data_source_id 기준으로 row 생성 */
+export async function createDataSourceItem(
+  dataSourceId: string,
+  properties: Record<string, unknown>,
+): Promise<PageResponse> {
+  return notionFetch<PageResponse>('/pages', {
+    method: 'POST',
+    body: JSON.stringify({
+      parent: { type: 'data_source_id', data_source_id: dataSourceId },
       properties,
     }),
   });

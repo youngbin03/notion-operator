@@ -30,3 +30,32 @@ export type WsErrorMessage = {
 };
 
 export type WebSocketMessage = WsTranscriptMessage | WsStatusMessage | WsErrorMessage;
+
+// ── 회의 처리 API ────────────────────────────────────────────────
+
+export interface WorkspaceConfig {
+  kanbanDbId?: string;
+  actionItemsDbId?: string;
+  teamMembers?: string[];
+}
+
+export interface ProcessMeetingRequest {
+  transcriptSegments: TranscriptSegment[];
+  notionPageId: string;
+  workspaceConfig?: WorkspaceConfig;
+}
+
+export interface ActionResult {
+  type: string;
+  status: 'ok' | 'error';
+  detail: string;
+  pageUrl?: string;
+}
+
+export interface ProcessMeetingResponse {
+  ok: boolean;
+  pageUrl?: string;
+  actions: ActionResult[];
+  summary: string;
+  error?: string;
+}

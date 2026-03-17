@@ -1,4 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
+import { executeNotionAction, type WorkspaceConfig } from '../notion/executor.js';
+import type { ActionResult } from '@notion-ai/shared';
 
 const MODEL = 'claude-sonnet-4-20250514';
 
@@ -38,7 +40,9 @@ export interface ToolCall {
 
 export interface AgentResult {
   toolCalls: ToolCall[];
+  actions: ActionResult[];
   finalText: string;
+  pageUrl?: string | undefined;
 }
 
 // ── Tool 정의 ───────────────────────────────────────────────────
@@ -50,7 +54,7 @@ const TOOLS: Anthropic.Tool[] = [
     input_schema: {
       type: 'object',
       properties: {
-        title: { type: 'string', description: '회의록 제목 (예: 2026-03-17 주간회의)' },
+        title: { type: 'string', description: '회의록 제목 (예: 2026-03-18 주간회의)' },
         attendees: {
           type: 'array',
           items: { type: 'string' },
@@ -107,9 +111,14 @@ const TOOLS: Anthropic.Tool[] = [
   },
 ];
 
-// ── 시스템 프롬프트 ─────────────────────────────────────────────
+// ── 시스템 프롬프트 빌더 ─────────────────────────────────────────
 
-const SYSTEM_PROMPT = `너는 스타트업 주간회의의 AI 비서다.
+function buildSystemPrompt(config: WorkspaceConfig): string {
+  const features: string[] = ['- create_meeting_note: 항상 호출 (회의 전체 구조화)'];
+  if (config.kanbanDbId) features.push('- update_kanban_status: 진행 상황이 보고된 작업 상태 업데이트');
+  if (config.actionItemsDbId) features.push('- add_action_item: 마감일·담당자가 명시된 업무 등록');
+
+  return `너는 스타트업 주간회의의 AI 비서다.
 전사 텍스트를 분석하여 적절한 도구를 호출하라.
 한국어 전사 텍스트를 처리한다.
 
@@ -121,13 +130,102 @@ const SYSTEM_PROMPT = `너는 스타트업 주간회의의 AI 비서다.
   - 상태값: "백로그" | "진행중" | "완료" | "보류"
 - 액션 아이템 DB: title, assignee(person), due_date(date), priority(select: high/medium/low), status
 
+## 활성화된 기능
+${features.join('\n')}
+
 **도구 호출 규칙:**
 1. 회의가 시작되면 반드시 create_meeting_note를 호출하여 전체 회의를 구조화
 2. 진행 상황이 보고된 작업은 update_kanban_status로 상태 업데이트
 3. 마감일과 담당자가 명시된 업무는 add_action_item으로 등록
 4. 하나의 전사에서 여러 tool을 순서대로 호출할 수 있음`;
+}
 
-// ── Agent 실행 ──────────────────────────────────────────────────
+// ── processTranscript: 실제 Notion 실행 포함 ────────────────────
+
+export async function processTranscript(
+  transcript: string,
+  config: WorkspaceConfig,
+): Promise<AgentResult> {
+  const apiKey = process.env['ANTHROPIC_API_KEY'];
+  if (!apiKey) throw new Error('ANTHROPIC_API_KEY is required');
+
+  const client = new Anthropic({ apiKey });
+
+  const toolCalls: ToolCall[] = [];
+  const actions: ActionResult[] = [];
+  let pageUrl: string | undefined;
+
+  const messages: Anthropic.MessageParam[] = [
+    {
+      role: 'user',
+      content: `다음 회의 전사 텍스트를 분석하고 적절한 도구를 호출해줘:\n\n${transcript}`,
+    },
+  ];
+
+  // agentic loop: tool_use가 없을 때까지 반복
+  while (true) {
+    const response = await client.messages.create({
+      model: MODEL,
+      max_tokens: 4096,
+      system: buildSystemPrompt(config),
+      tools: TOOLS,
+      messages,
+    });
+
+    messages.push({ role: 'assistant', content: response.content });
+
+    const toolUseBlocks = response.content.filter(
+      (b): b is Anthropic.ToolUseBlock => b.type === 'tool_use',
+    );
+
+    if (toolUseBlocks.length === 0 || response.stop_reason === 'end_turn') {
+      const finalText = response.content
+        .filter((b): b is Anthropic.TextBlock => b.type === 'text')
+        .map((b) => b.text)
+        .join('\n');
+      return { toolCalls, actions, finalText, pageUrl };
+    }
+
+    // 각 tool 호출을 순차 실행 후 실제 결과를 Claude에 반환
+    const toolResults: Anthropic.ToolResultBlockParam[] = [];
+
+    for (const block of toolUseBlocks) {
+      const call: ToolCall = {
+        id: block.id,
+        name: block.name,
+        input: block.input as Record<string, unknown>,
+      };
+      toolCalls.push(call);
+
+      let result: ActionResult;
+      try {
+        result = await executeNotionAction(block.name, call.input, config);
+      } catch (err) {
+        result = { type: block.name, status: 'error', detail: String(err) };
+      }
+      actions.push(result);
+
+      // 첫 번째 pageUrl 기록 (create_meeting_note 결과)
+      if (result.pageUrl && !pageUrl) pageUrl = result.pageUrl;
+
+      console.log(`[agent] ${block.name}: ${result.status} — ${result.detail}`);
+
+      toolResults.push({
+        type: 'tool_result',
+        tool_use_id: block.id,
+        content: JSON.stringify({
+          ok: result.status === 'ok',
+          detail: result.detail,
+          ...(result.pageUrl ? { pageUrl: result.pageUrl } : {}),
+        }),
+      });
+    }
+
+    messages.push({ role: 'user', content: toolResults });
+  }
+}
+
+// ── 하위 호환: PoC용 dry-run (Notion 미연동) ────────────────────
 
 export async function runMeetingAgent(transcript: string): Promise<AgentResult> {
   const apiKey = process.env['ANTHROPIC_API_KEY'];
@@ -140,39 +238,35 @@ export async function runMeetingAgent(transcript: string): Promise<AgentResult> 
     { role: 'user', content: `다음 회의 전사 텍스트를 분석하고 적절한 도구를 호출해줘:\n\n${transcript}` },
   ];
 
-  // agentic loop: tool_use가 없을 때까지 반복
   while (true) {
     const response = await client.messages.create({
       model: MODEL,
       max_tokens: 4096,
-      system: SYSTEM_PROMPT,
+      system: buildSystemPrompt({ parentPageId: '' }),
       tools: TOOLS,
       messages,
     });
 
-    // 현재 assistant 응답을 메시지에 추가
     messages.push({ role: 'assistant', content: response.content });
 
     const toolUseBlocks = response.content.filter(
       (b): b is Anthropic.ToolUseBlock => b.type === 'tool_use',
     );
 
-    // tool_use가 없으면 종료
     if (toolUseBlocks.length === 0 || response.stop_reason === 'end_turn') {
       const finalText = response.content
         .filter((b): b is Anthropic.TextBlock => b.type === 'text')
         .map((b) => b.text)
         .join('\n');
-      return { toolCalls, finalText };
+      return { toolCalls, actions: [], finalText };
     }
 
-    // tool 결과를 모아 한 번에 응답
     const toolResults: Anthropic.ToolResultBlockParam[] = toolUseBlocks.map((block) => {
       toolCalls.push({ id: block.id, name: block.name, input: block.input as Record<string, unknown> });
       return {
         type: 'tool_result',
         tool_use_id: block.id,
-        content: JSON.stringify({ ok: true, message: `${block.name} 호출 완료 (PoC: 실제 Notion 미연동)` }),
+        content: JSON.stringify({ ok: true, message: `${block.name} 완료 (dry-run)` }),
       };
     });
 
