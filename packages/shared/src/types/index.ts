@@ -1,2 +1,2 @@
 // Shared types for notion-ai monorepo
-export {};
+export * from './transcript.js';

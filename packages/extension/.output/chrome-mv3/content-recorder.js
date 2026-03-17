@@ -1,0 +1,19 @@
+var contentRecorder=(function(){"use strict";function A(e){return e}const R="ws://localhost:3001",y=16e3,w=250,S=`
+class AudioProcessor extends AudioWorkletProcessor {
+  process(inputs) {
+    const ch = inputs[0]?.[0];
+    if (ch) {
+      const i16 = new Int16Array(ch.length);
+      for (let i = 0; i < ch.length; i++) {
+        const s = Math.max(-1, Math.min(1, ch[i]));
+        i16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+      }
+      this.port.postMessage(i16.buffer, [i16.buffer]);
+    }
+    return true;
+  }
+}
+registerProcessor('audio-processor', AudioProcessor);
+`;let i=null,c=null,n=null,d=null,l=[],u=null;async function b(){if(i)return;i=await navigator.mediaDevices.getUserMedia({audio:{channelCount:1,echoCancellation:!0,noiseSuppression:!0}}),c=new AudioContext({sampleRate:y});const e=c.createMediaStreamSource(i);try{const t=new Blob([S],{type:"application/javascript"}),r=URL.createObjectURL(t);await c.audioWorklet.addModule(r),URL.revokeObjectURL(r);const s=new AudioWorkletNode(c,"audio-processor");s.port.onmessage=o=>{l.push(new Int16Array(o.data))},e.connect(s),u=()=>{e.disconnect(),s.disconnect()},console.log("[recorder] AudioWorklet 사용")}catch{const t=c.createScriptProcessor(4096,1,1);t.onaudioprocess=s=>{const o=s.inputBuffer.getChannelData(0),a=new Int16Array(o.length);for(let f=0;f<o.length;f++){const m=Math.max(-1,Math.min(1,o[f]));a[f]=m<0?m*32768:m*32767}l.push(a)};const r=c.createGain();r.gain.value=0,e.connect(t),t.connect(r),r.connect(c.destination),u=()=>{e.disconnect(),t.disconnect(),r.disconnect()},console.log("[recorder] ScriptProcessorNode 폴백")}n=new WebSocket(R),n.binaryType="arraybuffer",n.onopen=()=>{console.log("[recorder] WebSocket 연결됨"),d=setInterval(()=>{if(!n||n.readyState!==WebSocket.OPEN||l.length===0)return;const t=l.reduce((o,a)=>o+a.length,0),r=new Int16Array(t);let s=0;for(const o of l)r.set(o,s),s+=o.length;l=[],n.send(r.buffer)},w)},n.onmessage=t=>{if(typeof t.data=="string")try{const r=JSON.parse(t.data);r.type==="transcript"&&r.text&&chrome.runtime.sendMessage({type:"TRANSCRIPT",isFinal:r.is_final??!1,speaker:r.speaker??0,text:r.text,timestamp:r.timestamp??0,confidence:r.confidence??0}).catch(()=>{})}catch{}},n.onerror=()=>{chrome.runtime.sendMessage({type:"RECORDING_ERROR",error:"서버 연결 실패. ws://localhost:3001이 실행 중인지 확인하세요."}).catch(()=>{}),p()},n.onclose=t=>{t.code!==1e3&&i&&chrome.runtime.sendMessage({type:"RECORDING_ERROR",error:"서버 연결이 끊어졌습니다."}).catch(()=>{}),p()}}function p(){d&&(clearInterval(d),d=null),u==null||u(),u=null,i==null||i.getTracks().forEach(e=>e.stop()),i=null,c==null||c.close().catch(()=>{}),c=null,n==null||n.close(),n=null,l=[],console.log("[recorder] 녹음 중지")}const k={matches:["<all_urls>"],main(){chrome.runtime.onMessage.addListener((e,t,r)=>{if(e.type==="START_RECORDING")return b().then(()=>r({ok:!0})).catch(s=>{const o=s.name??"UnknownError";let a=`[${o}] ${s.message}`;o==="NotAllowedError"?a=`마이크 접근이 거부되었습니다.
+주소창 왼쪽 🔒 → 마이크 허용 후 다시 시도하세요.`:o==="NotFoundError"&&(a="마이크를 찾을 수 없습니다. 마이크가 연결돼 있는지 확인하세요."),r({ok:!1,error:a})}),!0;e.type==="STOP_RECORDING"&&(p(),r({ok:!0}))})}};function E(){}function h(e,...t){}const g={debug:(...e)=>h(console.debug,...e),log:(...e)=>h(console.log,...e),warn:(...e)=>h(console.warn,...e),error:(...e)=>h(console.error,...e)};return(()=>{try{}catch(t){throw g.error('Failed to initialize plugins for "content-recorder"',t),t}let e;try{e=k.main(),e instanceof Promise&&(e=e.catch(t=>{throw g.error('The unlisted script "content-recorder" crashed on startup!',t),t}))}catch(t){throw g.error('The unlisted script "content-recorder" crashed on startup!',t),t}return e})()})();
+contentRecorder;

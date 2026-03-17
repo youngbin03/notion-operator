@@ -4,15 +4,28 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "echo 'Extension dev server not configured yet'",
-    "build": "echo 'Extension build not configured yet'",
-    "type-check": "tsc --noEmit",
-    "clean": "rm -rf dist *.tsbuildinfo"
+    "dev": "wxt",
+    "build": "wxt build",
+    "type-check": "wxt prepare && tsc --noEmit",
+    "postinstall": "wxt prepare",
+    "clean": "rm -rf .output .wxt"
   },
   "dependencies": {
-    "@notion-ai/shared": "workspace:*"
+    "@notion-ai/shared": "workspace:*",
+    "react": "^19.2.4",
+    "react-dom": "^19.2.4",
+    "zustand": "^5.0.12"
   },
   "devDependencies": {
-    "typescript": "^5.4.5"
+    "@tailwindcss/vite": "^4.2.1",
+    "@types/chrome": "^0.1.38",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^4",
+    "@wxt-dev/module-react": "^1.2.2",
+    "tailwindcss": "^4.2.1",
+    "typescript": "^5.9.3",
+    "vite": "^6",
+    "wxt": "^0.20.19"
   }
 }
