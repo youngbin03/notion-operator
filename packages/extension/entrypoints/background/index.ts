@@ -87,6 +87,7 @@ function setupRecorderInTab() {
         const msg = JSON.parse(e.data) as {
           type: string; is_final?: boolean; speaker?: number;
           text?: string; timestamp?: number; confidence?: number;
+          event?: unknown;
         };
         if (msg.type === 'transcript' && msg.text) {
           chrome.runtime.sendMessage({
@@ -96,6 +97,11 @@ function setupRecorderInTab() {
             text: msg.text,
             timestamp: msg.timestamp ?? 0,
             confidence: msg.confidence ?? 0,
+          }).catch(() => {});
+        } else if (msg.type === 'meeting_event' && msg.event) {
+          chrome.runtime.sendMessage({
+            type: 'MEETING_EVENT',
+            event: msg.event,
           }).catch(() => {});
         }
       } catch { /**/ }
@@ -178,6 +184,12 @@ export default defineBackground(() => {
         case 'RECORDING_ERROR':
           // 주입된 스크립트의 sendMessage가 이미 sidepanel에 직접 도달함
           // 여기서 relay하면 sidepanel이 2번 수신함 → relay 제거
+          sendResponse({ ok: true });
+          break;
+
+        case 'MEETING_EVENT':
+          // 주입 스크립트 → background → sidepanel 릴레이
+          chrome.runtime.sendMessage({ type: 'MEETING_EVENT', event: message.event }).catch(() => {});
           sendResponse({ ok: true });
           break;
 

@@ -4,6 +4,8 @@ import { serve } from '@hono/node-server';
 import { createDeepgramProxy } from './deepgram-proxy.js';
 import meetings from './routes/meetings.js';
 import auth from './routes/auth.js';
+import workspace from './routes/workspace.js';
+import events from './routes/events.js';
 import { authMiddleware } from './middleware/auth.js';
 
 const app = new Hono();
@@ -14,9 +16,13 @@ app.use('*', cors({ origin: '*' }));
 // OAuth 라우트 (인증 불필요)
 app.route('/auth', auth);
 
-// 회의 처리 API (USE_OAUTH=true 시 JWT 검증)
+// 회의 처리 & 워크스페이스 API (USE_OAUTH=true 시 JWT 검증)
 app.use('/api/meetings/*', authMiddleware);
+app.use('/api/workspace/*', authMiddleware);
+app.use('/api/events/*', authMiddleware);
 app.route('/api/meetings', meetings);
+app.route('/api/workspace', workspace);
+app.route('/api/events', events);
 
 app.get('/', (c) => {
   return c.json({ ok: true, message: 'notion-ai server' });

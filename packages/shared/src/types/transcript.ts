@@ -29,7 +29,18 @@ export type WsErrorMessage = {
   message: string;
 };
 
-export type WebSocketMessage = WsTranscriptMessage | WsStatusMessage | WsErrorMessage;
+import type { MeetingEvent } from './events.js';
+
+export type WsMeetingEventMessage = {
+  type:  'meeting_event';
+  event: MeetingEvent;
+};
+
+export type WebSocketMessage =
+  | WsTranscriptMessage
+  | WsStatusMessage
+  | WsErrorMessage
+  | WsMeetingEventMessage;
 
 // ── 회의 처리 API ────────────────────────────────────────────────
 

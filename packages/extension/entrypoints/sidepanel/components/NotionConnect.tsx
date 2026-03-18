@@ -21,7 +21,6 @@ export function NotionConnect() {
       });
     });
 
-    // auth-success 페이지에서 저장 후 변경 감지
     const handleChange = (changes: Record<string, chrome.storage.StorageChange>) => {
       if ('notionConnected' in changes || 'notionJwt' in changes) {
         chrome.storage.local.get(['notionConnected', 'workspaceName', 'notionJwt'], (res) => {
@@ -37,7 +36,6 @@ export function NotionConnect() {
     return () => chrome.storage.onChanged.removeListener(handleChange);
   }, []);
 
-  // runtime 메시지 수신 (auth-success → sidepanel)
   useEffect(() => {
     const handler = (msg: { type: string; workspaceName?: string }) => {
       if (msg.type === 'NOTION_CONNECTED') {
@@ -62,19 +60,21 @@ export function NotionConnect() {
 
   if (state.connected) {
     return (
-      <div className="flex items-center gap-1.5">
-        <span className="text-[10px] text-emerald-600 dark:text-emerald-400
-                         bg-emerald-50 dark:bg-emerald-900/30
-                         px-1.5 py-0.5 rounded truncate max-w-[90px]"
+      <div className="flex items-center gap-1">
+        <span className="text-[11px] text-[#448361] truncate max-w-[80px]"
               title={state.workspaceName}>
-          ✓ {state.workspaceName ?? 'Connected'}
+          {state.workspaceName ?? 'Connected'}
         </span>
         <button
           onClick={handleDisconnect}
           title="연결 해제"
-          className="text-[10px] text-gray-400 hover:text-red-500 transition-colors leading-none"
+          className="h-7 w-7 flex items-center justify-center rounded-md
+                     text-[#9b9a97] hover:bg-[#fbe4e4] dark:hover:bg-[#3d2121]
+                     hover:text-[#eb5757] transition-colors"
         >
-          ✕
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+            <path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" strokeWidth="1.2"/>
+          </svg>
         </button>
       </div>
     );
@@ -83,11 +83,12 @@ export function NotionConnect() {
   return (
     <button
       onClick={handleConnect}
-      className="flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-medium
-                 bg-gray-100 dark:bg-gray-800 text-gray-500 dark:text-gray-400
-                 hover:bg-gray-200 dark:hover:bg-gray-700 transition-colors"
+      className="h-7 px-2.5 rounded-md text-[12px] font-medium
+                 text-[#37352f] dark:text-[#ffffffcf]
+                 bg-[#f7f6f3] dark:bg-[#252525]
+                 hover:bg-[#efedea] dark:hover:bg-[#2f2f2f] transition-colors"
     >
-      🔗 Notion 연결
+      Notion 연결
     </button>
   );
 }

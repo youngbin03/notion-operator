@@ -15,9 +15,10 @@ import type {
 import type { ActionResult } from '@notion-ai/shared';
 
 export interface WorkspaceConfig {
-  parentPageId: string;
-  kanbanDbId?: string;
+  parentPageId:    string;
+  kanbanDbId?:     string;
   actionItemsDbId?: string;
+  teamMembers?:    Array<{ transcriptName: string; notionUserId?: string; notionUserName?: string }>;
 }
 
 // ── 세션 캐시: DB ID → data source ID 매핑 ────────────────────────
@@ -65,7 +66,7 @@ export async function executeNotionAction(
   return withRetry(async () => {
     switch (toolName) {
       case 'create_meeting_note': {
-        const inp = input as CreateMeetingNoteInput;
+        const inp = input as unknown as CreateMeetingNoteInput;
         const today = new Date().toISOString().slice(0, 10);
 
         const md = [
@@ -89,7 +90,7 @@ export async function executeNotionAction(
       }
 
       case 'update_kanban_status': {
-        const inp = input as UpdateKanbanStatusInput;
+        const inp = input as unknown as UpdateKanbanStatusInput;
 
         // data source ID 확보 (기존 DB ID 또는 자동 생성)
         let dataSourceId: string;
@@ -148,7 +149,7 @@ export async function executeNotionAction(
       }
 
       case 'add_action_item': {
-        const inp = input as AddActionItemInput;
+        const inp = input as unknown as AddActionItemInput;
 
         // data source ID 확보 (기존 DB ID 또는 자동 생성)
         let dataSourceId: string;

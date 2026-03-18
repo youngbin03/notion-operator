@@ -43,10 +43,12 @@ meetings.post('/process', async (c) => {
     return c.json({ ok: false, error: '확정(isFinal) 전사 텍스트가 없습니다' }, 400);
   }
 
-  const config = {
+  const kanbanDbId      = workspaceConfig?.kanbanDbId     ?? process.env['NOTION_KANBAN_DB_ID'];
+  const actionItemsDbId = workspaceConfig?.actionItemsDbId ?? process.env['NOTION_ACTION_ITEMS_DB_ID'];
+  const config: import('../services/notion/executor.js').WorkspaceConfig = {
     parentPageId: notionPageId,
-    kanbanDbId: workspaceConfig?.kanbanDbId ?? process.env['NOTION_KANBAN_DB_ID'],
-    actionItemsDbId: workspaceConfig?.actionItemsDbId ?? process.env['NOTION_ACTION_ITEMS_DB_ID'],
+    ...(kanbanDbId      ? { kanbanDbId }      : {}),
+    ...(actionItemsDbId ? { actionItemsDbId } : {}),
   };
 
   console.log(`[meetings] processing ${transcriptSegments.length} segments (${transcript.split('\n').length} lines)`);

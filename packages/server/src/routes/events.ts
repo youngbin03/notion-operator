@@ -1,0 +1,85 @@
+import { Hono } from 'hono';
+import { executeNotionAction, type WorkspaceConfig } from '../services/notion/executor.js';
+import type { MeetingEvent, SavedWorkspaceConfig } from '@notion-ai/shared';
+
+const events = new Hono();
+
+// ── POST /api/events/execute ───────────────────────────────────────
+// 유저가 확인한 이벤트를 Notion에 실행한다.
+
+events.post('/execute', async (c) => {
+  let body: { event: MeetingEvent; workspaceConfig: SavedWorkspaceConfig };
+
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ ok: false, error: '요청 파싱 실패' }, 400);
+  }
+
+  const { event, workspaceConfig } = body;
+
+  if (!event || !workspaceConfig) {
+    return c.json({ ok: false, error: 'event, workspaceConfig 필수' }, 400);
+  }
+
+  if (!workspaceConfig.meetingNotesParentId) {
+    return c.json({ ok: false, error: 'meetingNotesParentId 필수' }, 400);
+  }
+
+  const config: WorkspaceConfig = {
+    parentPageId: workspaceConfig.meetingNotesParentId,
+    ...(workspaceConfig.kanbanDbId      ? { kanbanDbId:      workspaceConfig.kanbanDbId }      : {}),
+    ...(workspaceConfig.actionItemsDbId ? { actionItemsDbId: workspaceConfig.actionItemsDbId } : {}),
+    ...(workspaceConfig.teamMembers     ? { teamMembers:     workspaceConfig.teamMembers }     : {}),
+  };
+
+  // 이벤트 타입 → Notion 액션 매핑
+  let notionTool: string | null = null;
+  let input: Record<string, unknown> = {};
+
+  switch (event.type) {
+    case 'ACTION_ITEM': {
+      if (!config.actionItemsDbId) {
+        return c.json({ ok: false, error: '액션 아이템 DB 미설정' }, 400);
+      }
+      notionTool = 'add_action_item';
+      const d = event.extractedData;
+      input = {
+        title:    (d['task'] as string | undefined) ?? event.rawText.slice(0, 100),
+        assignee: (d['assignee'] as string | undefined) ?? '미정',
+        due_date: (d['dueDate'] as string | undefined) ?? new Date().toISOString().slice(0, 10),
+        priority: 'medium',
+      };
+      break;
+    }
+
+    case 'STATUS_UPDATE': {
+      if (!config.kanbanDbId) {
+        return c.json({ ok: false, error: '칸반 DB 미설정' }, 400);
+      }
+      notionTool = 'update_kanban_status';
+      const d = event.extractedData;
+      input = {
+        item_title: (d['item'] as string | undefined) ?? event.rawText.slice(0, 100),
+        old_status: (d['oldStatus'] as string | undefined) ?? '백로그',
+        new_status: (d['status'] as string | undefined) ?? '진행중',
+        assignee:   (d['assignee'] as string | undefined) ?? '미정',
+      };
+      break;
+    }
+
+    default:
+      return c.json({ ok: false, error: `실행 불가 이벤트 유형: ${event.type}` }, 400);
+  }
+
+  try {
+    const result = await executeNotionAction(notionTool, input, config);
+    console.log(`[events] execute ${notionTool}: ${result.status} — ${result.detail}`);
+    return c.json({ ok: result.status === 'ok', result });
+  } catch (err) {
+    console.error('[events] execute error:', err);
+    return c.json({ ok: false, error: String(err) }, 500);
+  }
+});
+
+export default events;
