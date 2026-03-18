@@ -32,7 +32,8 @@ export class TranscriptBuffer {
   private classifiedHashes   = new Set<string>();  // 중복 분류 방지용 해시
   private commandDedupSet    = new Set<string>(); // 명령 중복 감지 방지
 
-  private pendingCommandChunk:       string | null = null; // 10자 미만 단편 누적용
+  private pendingCommandChunks:      string[] = [];       // 10자 미만 단편 누적용
+  private pendingFlushTimer:         ReturnType<typeof setTimeout> | null = null; // 단편 강제 플러시 타이머
   private commandClaimedTimestamps = new Set<number>(); // knowledge 세션: 명령 처리 완료된 세그먼트
   private destroyed                = false;             // destroy() 후 콜백 차단
 
@@ -141,19 +142,48 @@ export class TranscriptBuffer {
   // ── 명령 감지 → 파싱 파이프라인 ─────────────────────────────────
 
   private async runCommandDetection(text: string): Promise<void> {
-    // ── 짧은 단편 처리: 10자 미만이면 pending으로 저장하고 다음 세그먼트와 합침 ──
-    if (text.trim().length < 10) {
-      this.pendingCommandChunk = text.trim();
-      console.log(`[buffer] short chunk stored as pending: "${text.trim()}"`);
+    // ── 짧은 단편 처리: 10자 미만이면 pending 누적, 합산 ≥10자 또는 2초 후 플러시 ──
+    const trimmed = text.trim();
+
+    if (trimmed.length < 10) {
+      this.pendingCommandChunks.push(trimmed);
+      const accumulated = this.pendingCommandChunks.join(' ');
+      console.log(`[buffer] short chunk accumulated (${accumulated.length}자): "${trimmed}"`);
+
+      if (accumulated.length >= 10) {
+        // 누적이 충분 → 즉시 처리
+        if (this.pendingFlushTimer) { clearTimeout(this.pendingFlushTimer); this.pendingFlushTimer = null; }
+        this.pendingCommandChunks = [];
+        return this.processCommandText(accumulated);
+      }
+
+      // 2초 후에도 다음 세그먼트 없으면 강제 플러시
+      if (this.pendingFlushTimer) clearTimeout(this.pendingFlushTimer);
+      this.pendingFlushTimer = setTimeout(() => {
+        this.pendingFlushTimer = null;
+        if (this.pendingCommandChunks.length > 0 && !this.destroyed) {
+          const flushed = this.pendingCommandChunks.join(' ');
+          this.pendingCommandChunks = [];
+          console.log(`[buffer] pending flush (timeout): "${flushed}"`);
+          this.processCommandText(flushed).catch(console.error);
+        }
+      }, 2_000);
       return;
     }
 
-    // pending chunk가 있으면 앞에 붙여서 fullText 생성
-    const fullText = this.pendingCommandChunk
-      ? `${this.pendingCommandChunk} ${text}`
-      : text;
-    this.pendingCommandChunk = null;
+    // ≥10자 세그먼트: pending이 있으면 앞에 붙여서 처리
+    if (this.pendingFlushTimer) { clearTimeout(this.pendingFlushTimer); this.pendingFlushTimer = null; }
+    const fullText = this.pendingCommandChunks.length > 0
+      ? `${this.pendingCommandChunks.join(' ')} ${trimmed}`
+      : trimmed;
+    this.pendingCommandChunks = [];
 
+    return this.processCommandText(fullText);
+  }
+
+  // ── 명령 텍스트 처리 (dedup → detect → parse → dispatch) ────────
+
+  private async processCommandText(fullText: string): Promise<void> {
     // 60초 내 동일 텍스트 중복 처리 방지
     const dedupKey = fullText.trim().slice(0, 80);
     if (this.commandDedupSet.has(dedupKey)) return;
@@ -170,10 +200,10 @@ export class TranscriptBuffer {
     const detection = await detectCommand({
       text:         fullText,
       recentContext,
-      hasKnowledge: !!this.knowledge,
+      hasKnowledge: !!(this.knowledge || this.semanticMap),
     });
 
-    if (!detection.isCommand || detection.confidence < 0.85) {
+    if (!detection.isCommand || detection.confidence < 0.8) {
       console.log(`[buffer] not a command (conf=${detection.confidence.toFixed(2)})`);
       return;
     }
@@ -300,8 +330,10 @@ export class TranscriptBuffer {
 
   destroy(): void {
     this.destroyed = true;
-    if (this.classifierTimer) { clearInterval(this.classifierTimer); this.classifierTimer = null; }
-    if (this.updaterTimer)    { clearInterval(this.updaterTimer);    this.updaterTimer    = null; }
+    if (this.classifierTimer)   { clearInterval(this.classifierTimer);   this.classifierTimer   = null; }
+    if (this.updaterTimer)      { clearInterval(this.updaterTimer);      this.updaterTimer      = null; }
+    if (this.pendingFlushTimer) { clearTimeout(this.pendingFlushTimer);  this.pendingFlushTimer = null; }
+    this.pendingCommandChunks = [];
     this.segments    = [];
     this.allSegments = [];
   }

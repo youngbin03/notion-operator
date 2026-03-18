@@ -2,6 +2,7 @@ import { parsePageStructure, type PageStructure } from './schema-parser.js';
 import { generateSemanticMap, buildFallbackSemanticMap, type SemanticMap } from '../ai/semantic-mapper.js';
 import { getCachedSemanticMap, cacheSemanticMap, invalidateSemanticMap } from './semantic-cache.js';
 import { saveSemanticMapToNotion, hashStructure } from './semantic-page.js';
+import { waitForPrefetch } from './prefetch-registry.js';
 import { FOOTER_SENTINEL } from '../../constants.js';
 import { ItemIndex, type IndexedItem } from './item-index.js';
 import { CommandResolver, type ResolvedCommand } from '../ai/command-resolver.js';
@@ -188,8 +189,17 @@ export class KnowledgeSession {
     // 구조 해시 계산 (Phase A 스키마 기반 — 캐시 무효화 판단에 사용)
     const structureHash = hashStructure(ps);
 
-    // 캐시 히트 → 해시 검증
-    const cached = await getCachedSemanticMap(parentPageId);
+    // 캐시 히트 → 해시 검증 (프리페치 진행 중이면 최대 20초 대기)
+    let cached = await getCachedSemanticMap(parentPageId);
+    if (!cached) {
+      const inflight = waitForPrefetch(parentPageId);
+      if (inflight) {
+        console.log(`[knowledge-session] Phase B: 프리페치 대기 중...`);
+        await Promise.race([inflight, new Promise<void>((r) => setTimeout(r, 20_000))]);
+        cached = await getCachedSemanticMap(parentPageId);
+      }
+    }
+
     if (cached) {
       if (cached._structureHash && cached._structureHash !== structureHash) {
         // 스키마 변경 감지 → 캐시 무효화 후 재생성

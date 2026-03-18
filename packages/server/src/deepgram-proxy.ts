@@ -16,6 +16,7 @@ import { parsePageStructure } from './services/notion/schema-parser.js';
 import { generateSemanticMap, buildFallbackSemanticMap } from './services/ai/semantic-mapper.js';
 import { getCachedSemanticMap, cacheSemanticMap } from './services/notion/semantic-cache.js';
 import { saveSemanticMapToNotion, hashStructure } from './services/notion/semantic-page.js';
+import { registerPrefetch, unregisterPrefetch } from './services/notion/prefetch-registry.js';
 
 // ── Deepgram URL ──────────────────────────────────────────────────
 
@@ -54,8 +55,11 @@ function buildMeetingTemplate(_title: string): string {
   const date = new Date().toLocaleDateString('ko-KR', {
     year: 'numeric', month: 'long', day: 'numeric', weekday: 'long',
   });
+  // BANNER_RECORDING은 원본 그대로 사용 — finalize에서 정확히 매치해야 하므로
+  // 날짜는 배너 바로 아래 별도 줄로 삽입
   return [
-    `${BANNER_RECORDING.replace('녹음 진행 중...', `${date} 녹음 진행 중...`)}`,
+    BANNER_RECORDING,
+    `> ${date}`,
     '',
     '## 참석자',
     '',
@@ -70,11 +74,6 @@ function buildMeetingTemplate(_title: string): string {
 
 // ── 시맨틱 맵 백그라운드 프리페치 ─────────────────────────────────
 
-/**
- * workspace_config 수신 직후 캐시가 없을 때 백그라운드에서 SemanticMap을 미리 생성.
- * KnowledgeSession.initialize() Phase B가 캐시 히트로 빠르게 완료됨.
- * 레이스 컨디션 방지를 위해 시작 시 캐시를 재확인.
- */
 async function prefetchSemanticMap(parentPageId: string): Promise<void> {
   // 재확인 — 동시 요청으로 이미 채워진 경우 스킵
   const existing = await getCachedSemanticMap(parentPageId);
@@ -104,6 +103,7 @@ async function prefetchSemanticMap(parentPageId: string): Promise<void> {
     `(DB ${Object.keys(map.databases).length}개, 어휘 ${Object.keys(map.vocabulary).length}개)`,
   );
 }
+
 
 // ── Deepgram 프록시 생성 ──────────────────────────────────────────
 
@@ -359,9 +359,10 @@ export function createDeepgramProxy(port: number): WebSocketServer {
               console.log(`[proxy] 시맨틱 맵 캐시 히트 (프리페치 스킵): ${parentId}`);
             } else {
               console.log(`[proxy] 시맨틱 맵 캐시 없음 — 백그라운드 프리페치 시작: ${parentId}`);
-              prefetchSemanticMap(parentId).catch((err) =>
-                console.warn('[proxy] 프리페치 실패 (non-critical):', String(err)),
-              );
+              const p = prefetchSemanticMap(parentId)
+                .catch((err) => console.warn('[proxy] 프리페치 실패 (non-critical):', String(err)))
+                .finally(() => unregisterPrefetch(parentId));
+              registerPrefetch(parentId, p);
             }
           }).catch(() => { /* non-critical */ });
 
