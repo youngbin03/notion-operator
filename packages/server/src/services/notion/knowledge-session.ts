@@ -1,5 +1,8 @@
 import { parsePageStructure, type PageStructure } from './schema-parser.js';
-import { generateSemanticMap, type SemanticMap } from '../ai/semantic-mapper.js';
+import { generateSemanticMap, buildFallbackSemanticMap, type SemanticMap } from '../ai/semantic-mapper.js';
+import { getCachedSemanticMap, cacheSemanticMap, invalidateSemanticMap } from './semantic-cache.js';
+import { saveSemanticMapToNotion, hashStructure } from './semantic-page.js';
+import { FOOTER_SENTINEL } from '../../constants.js';
 import { ItemIndex, type IndexedItem } from './item-index.js';
 import { CommandResolver, type ResolvedCommand } from '../ai/command-resolver.js';
 import { fetchWorkspaceUsers } from './knowledge-loader.js';
@@ -9,16 +12,12 @@ import type { TranscriptBuffer } from '../transcription/buffer.js';
 import type { TeamMember } from './knowledge-loader.js';
 import type { ParsedCommand, CommandType, WsCommandResultMessage } from '@notion-ai/shared';
 
-// ── 라이브 섹션 sentinel ──────────────────────────────────────────
-
-const LIVE_SENTINEL = '---\n<!-- live-section-end -->';
-
 function nowKR(): string {
   return new Date().toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
 async function appendToLiveSection(pageId: string, content: string): Promise<void> {
-  await appendPageMarkdown(pageId, content, LIVE_SENTINEL);
+  await appendPageMarkdown(pageId, content, FOOTER_SENTINEL);
 }
 
 // ── 공개 타입 ─────────────────────────────────────────────────────
@@ -34,7 +33,7 @@ export interface SessionExecutionResult {
 
 // ── 샘플 아이템 조회 (Phase B용: DB별 최대 5개) ──────────────────
 
-async function fetchSampleItems(
+export async function fetchSampleItems(
   databases: Array<{ databaseId: string; dataSourceId: string }>,
 ): Promise<Map<string, unknown[]>> {
   const map = new Map<string, unknown[]>();
@@ -184,14 +183,56 @@ export class KnowledgeSession {
     console.log(`[knowledge-session] Phase A 완료: DB ${ps.databases.length}개`);
 
     // ── Phase B ────────────────────────────────────────────────────
-    const sampleItems = await fetchSampleItems(ps.databases);
-    const map         = await generateSemanticMap(ps, sampleItems);
-    this.semanticMap  = map;
-    buffer.setSemanticMap(map); // resolves knowledgeReadyPromise with null
+    let map: SemanticMap | null = null;
+
+    // 구조 해시 계산 (Phase A 스키마 기반 — 캐시 무효화 판단에 사용)
+    const structureHash = hashStructure(ps);
+
+    // 캐시 히트 → 해시 검증
+    const cached = await getCachedSemanticMap(parentPageId);
+    if (cached) {
+      if (cached._structureHash && cached._structureHash !== structureHash) {
+        // 스키마 변경 감지 → 캐시 무효화 후 재생성
+        console.log(`[knowledge-session] Phase B 스키마 변경 감지 → 캐시 무효화 (${parentPageId})`);
+        invalidateSemanticMap(parentPageId).catch(() => { /* non-critical */ });
+      } else {
+        map = cached;
+        console.log(`[knowledge-session] Phase B 캐시 히트: ${parentPageId}`);
+      }
+    }
+
+    if (map === null) {
+      const sampleItems = await fetchSampleItems(ps.databases);
+      let generated = await generateSemanticMap(ps, sampleItems);
+
+      // Phase B 결과가 비어있으면 (Haiku 실패 등) → Phase A 구조 기반 폴백
+      if (Object.keys(generated.databases).length === 0) {
+        console.warn('[knowledge-session] Phase B 결과 비어있음 → 폴백 맵 사용');
+        generated = buildFallbackSemanticMap(ps);
+      }
+
+      // 해시 첨부 후 캐시 저장 + Notion 기록 — 비동기, 세션 초기화 블로킹하지 않음
+      generated._structureHash = structureHash;
+      cacheSemanticMap(parentPageId, generated).catch((err) =>
+        console.warn('[knowledge-session] 캐시 저장 실패 (non-critical):', String(err)),
+      );
+      saveSemanticMapToNotion(parentPageId, generated, ps).catch((err) =>
+        console.warn('[knowledge-session] Notion 맵 저장 실패 (non-critical):', String(err)),
+      );
+      map = generated;
+    }
+
+    const fromCache = cached !== null && map === cached;
+    // map은 위 분기에서 반드시 할당됨 (null 불가)
+    const resolvedMap = map!;
+
+    this.semanticMap  = resolvedMap;
+    buffer.setSemanticMap(resolvedMap); // resolves knowledgeReadyPromise with null
     console.log(
-      `[knowledge-session] Phase B 완료: 어휘 ${Object.keys(map.vocabulary).length}개, ` +
-      `팀원 ${Object.keys(map.members).length}명, ` +
-      `하위페이지 ${Object.keys(map.subPages).length}개`,
+      `[knowledge-session] Phase B 완료 (${fromCache ? '캐시' : 'Haiku'}): ` +
+      `DB ${Object.keys(resolvedMap.databases).length}개, ` +
+      `어휘 ${Object.keys(resolvedMap.vocabulary).length}개, ` +
+      `팀원 ${Object.keys(resolvedMap.members).length}명`,
     );
 
     // ── 팀원 조회 (Phase C와 병렬) ─────────────────────────────────
@@ -199,17 +240,31 @@ export class KnowledgeSession {
       // ── Phase C ────────────────────────────────────────────────────
       (async () => {
         const index = new ItemIndex();
-        index.setSemanticMap(map);
+        index.setSemanticMap(resolvedMap);
         this.itemIndex = index;
 
-        // 메인 DB 로드
-        await Promise.allSettled(
-          ps.databases.map((db) =>
-            index.loadFromDataSource(db.dataSourceId, db.name, db.databaseId),
-          ),
-        );
+        // relation이 없는 DB 먼저 로드 (titleCache 채움)
+        const hasRelation = (db: typeof ps.databases[0]) =>
+          db.properties.some((p) => p.type === 'relation');
+        const noDeps   = ps.databases.filter((db) => !hasRelation(db));
+        const withDeps = ps.databases.filter((db) =>  hasRelation(db));
 
-        // 하위 페이지 내부 DB 로드 (순차 — API 부하 분산)
+        // 1단계: 비-relation DB 병렬 로드 → titleCache에 항목 제목 등록
+        if (noDeps.length > 0) {
+          await Promise.allSettled(
+            noDeps.map((db) =>
+              index.loadFromDataSource(db.dataSourceId, db.name, db.databaseId),
+            ),
+          );
+        }
+
+        // 2단계: relation DB 순차 로드 (titleCache 활용해 제목 resolve)
+        for (const db of withDeps) {
+          await index.loadFromDataSource(db.dataSourceId, db.name, db.databaseId)
+            .catch((err) => console.warn(`[knowledge-session] DB 로드 실패 (${db.name}):`, String(err)));
+        }
+
+        // 3단계: 하위 페이지 내부 DB 로드 (순차 — API 부하 분산)
         for (const subPage of ps.subPages) {
           for (const childDb of subPage.childDatabases ?? []) {
             this.dbIdMap.set(childDb.name, childDb.databaseId);
@@ -491,7 +546,7 @@ export class KnowledgeSession {
     const summary = `${targetItems.length}개 항목 → "${targetRelation.title}"으로 이동 (성공: ${successCount}개)`;
 
     const lines = [
-      `### [${nowKR()}] 이동: ${successCount}건`,
+      `### [${nowKR()}] ➡️ 이동: ${successCount}건`,
       ...targetItems.map((i) => `- ${i.title} → ${targetRelation.title}`),
     ];
     await appendToLiveSection(meetingPageId, lines.join('\n'));
@@ -577,7 +632,7 @@ export class KnowledgeSession {
     const summary = `${targetDb.name}에 ${successCount}개 항목 생성`;
 
     const lines = [
-      `### [${nowKR()}] 생성: ${successCount}건`,
+      `### [${nowKR()}] ➕ 생성: ${successCount}건`,
       ...(items ?? []).map((title) => `- ${title}`),
     ];
     await appendToLiveSection(meetingPageId, lines.join('\n'));
@@ -634,7 +689,7 @@ export class KnowledgeSession {
 
     const changeDesc = (updates ?? []).map((u) => `${u.prop}: ${u.value}`).join(', ');
     const lines = [
-      `### [${nowKR()}] 업데이트`,
+      `### [${nowKR()}] ✏️ 업데이트`,
       ...targetItems.map((i) => `- ${i.title}: ${changeDesc}`),
     ];
     await appendToLiveSection(meetingPageId, lines.join('\n'));
@@ -658,7 +713,7 @@ export class KnowledgeSession {
     const sprintValue = scope?.['sprint'];
 
     const lines: string[] = [
-      `### [${nowKR()}] 현황 요약${sprintValue ? ` (${sprintValue})` : ''}`,
+      `### [${nowKR()}] 📊 현황 요약${sprintValue ? ` (${sprintValue})` : ''}`,
       '',
     ];
 
@@ -752,7 +807,7 @@ export class KnowledgeSession {
 
     const pageContent = lines.join('\n') || '_(내용 없음)_';
     const title       = targetPageTitle ?? targetPageId;
-    const heading     = `### [${nowKR()}] 페이지: ${title}`;
+    const heading     = `### [${nowKR()}] 📄 페이지: ${title}`;
     const markdown    = [heading, '', pageContent].join('\n');
 
     await appendToLiveSection(meetingPageId, markdown);
@@ -785,4 +840,5 @@ export class KnowledgeSession {
     const result = await this._queryAndDisplay(cmd, meetingPageId);
     return { ...result, commandType: 'query_sub_db' };
   }
+
 }

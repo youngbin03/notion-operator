@@ -58,20 +58,29 @@ ${vocabLines.length > 0 ? `\n## 용어 사전\n${vocabLines.join('\n')}` : ''}${
 - update_properties: 기존 항목 속성 변경
 - summarize: 현황 집계/요약
 - navigate: 페이지 열기
+- fetch_page: 하위 페이지 내용을 조회하여 회의록에 삽입 (targetPage 필드 사용)
+- query_sub_db: 하위 페이지 안에 있는 DB 조회 (targetPage + targetDb 필드 사용)
 
 ## 중요
 항목의 정확한 이름을 출력할 필요 없다.
 "2차", "프론트" 같은 키워드만 추출하면 서버가 resolve한다.
 용어 사전의 term을 그대로 value에 쓰면 된다.
 
+## 날짜 필터
+날짜 속성에 대한 필터는 op: "date_range"를 사용하고 value에 상대 키워드를 넣는다.
+상대 키워드: today(오늘), this_week(이번주), next_week(다음주), this_month(이번달), overdue(기한초과)
+단일 날짜 비교: op: "after"|"before"|"on_or_after"|"on_or_before", value: "YYYY-MM-DD"
+
 ## 출력 형식
 { 로 시작하고 } 로 끝나는 순수 JSON만 출력하라. 코드 펜스(\`\`\`)나 설명 텍스트를 절대 포함하지 마라.
 {
-  "commandType": "query_and_display|move_items|create_items|update_properties|summarize|navigate",
+  "commandType": "query_and_display|move_items|create_items|update_properties|summarize|navigate|fetch_page|query_sub_db",
   "targetDb": "DB명",
+  "targetPage": "하위 페이지 검색어 (fetch_page/query_sub_db용)",
   "filters": [
     { "property": "속성명", "value": "값", "op": "equals|not_equals|contains" },
-    { "property": "속성명", "semantic": "not_done|done|in_progress|not_started" }
+    { "property": "속성명", "semantic": "not_done|done|in_progress|not_started" },
+    { "property": "날짜속성명", "op": "date_range", "value": "next_week" }
   ],
   "moveRelation": { "property": "관계속성명", "value": "이동 대상 키워드" },
   "resetStatus": "이동 후 초기화할 상태값",
@@ -110,6 +119,32 @@ ${vocabLines.length > 0 ? `\n## 용어 사전\n${vocabLines.join('\n')}` : ''}${
   ],
   "moveRelation": { "property": "🚀 Sprint Board", "value": "3차" },
   "confidence": 0.95, "ambiguous": false
+}
+
+입력: "다음 주 일정 보여줘"
+출력: {
+  "commandType": "query_and_display",
+  "targetDb": "일정",
+  "filters": [
+    { "property": "시작날짜", "op": "date_range", "value": "next_week" }
+  ],
+  "displayFormat": "list",
+  "confidence": 0.9, "ambiguous": false
+}
+
+입력: "개발 일정 페이지 내용 가져와줘"
+출력: {
+  "commandType": "fetch_page",
+  "targetPage": "개발 일정",
+  "confidence": 0.88, "ambiguous": false
+}
+
+입력: "기획 페이지 안에 있는 태스크 DB 조회해줘"
+출력: {
+  "commandType": "query_sub_db",
+  "targetPage": "기획",
+  "targetDb": "태스크",
+  "confidence": 0.85, "ambiguous": false
 }`;
 }
 
@@ -234,7 +269,9 @@ function normalizeSemanticOutput(raw: Record<string, unknown>): ParsedCommand {
 
   if (typeof raw['targetDb']    === 'string') result.targetDb    = raw['targetDb'];
   if (typeof raw['resetStatus'] === 'string') result.resetStatus = raw['resetStatus'];
-  if (typeof raw['targetQuery'] === 'string') result.targetQuery = raw['targetQuery'];
+  // targetPage (fetch_page / query_sub_db) → targetQuery
+  const targetPage = raw['targetPage'] ?? raw['targetQuery'];
+  if (typeof targetPage === 'string') result.targetQuery = targetPage;
   if (typeof raw['ambiguityReason'] === 'string') result.ambiguityReason = raw['ambiguityReason'];
   if (typeof raw['groupBy']     === 'string') result.groupBy     = raw['groupBy'];
   const fmt = raw['displayFormat'];

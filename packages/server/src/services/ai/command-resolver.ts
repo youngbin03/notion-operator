@@ -294,9 +294,11 @@ export class CommandResolver {
         if (range) {
           // 'after'/'on_or_after' → from만, 'before'/'on_or_before' → to만
           if (cond.op === 'after' || cond.op === 'on_or_after') {
-            return { prop: cond.prop, dateRange: { from: range.from ?? range.to } };
+            const from = range.from ?? range.to;
+            return { prop: cond.prop, dateRange: from ? { from } : {} };
           } else {
-            return { prop: cond.prop, dateRange: { to: range.to ?? range.from } };
+            const to = range.to ?? range.from;
+            return { prop: cond.prop, dateRange: to ? { to } : {} };
           }
         }
         // ISO 날짜 문자열 그대로 사용
@@ -372,11 +374,17 @@ export class CommandResolver {
         return { prop: cond.prop, value: resolves, op: 'equals' };
       }
 
+      case 'item_alias': {
+        // 항목 별칭 → 전체 이름으로 치환, contains로 부분 매칭
+        const safeOp = (cond.op && cond.op !== 'date_range') ? cond.op : 'contains';
+        return { prop: cond.prop, value: resolves, op: safeOp };
+      }
+
       default: {
         warnings.push(`필터 값 "${cond.value}" vocabulary 타입 "${entry.type}" — 그대로 사용`);
         const fallback: ResolvedFilter = { prop: cond.prop };
         if (cond.value !== undefined) fallback.value = cond.value;
-        if (cond.op    !== undefined) fallback.op    = cond.op;
+        if (cond.op !== undefined && cond.op !== 'date_range') fallback.op = cond.op;
         return fallback;
       }
     }

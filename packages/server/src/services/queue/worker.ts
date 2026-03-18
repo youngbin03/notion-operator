@@ -3,6 +3,7 @@ import { redisConnection, notifySession, sessionHasKnowledge, type NotionJobData
 import { createDatabaseItem, createDataSourceItem, updateDatabaseItem } from '../notion/databases.js';
 import { notionFetch } from '../notion/client.js';
 import { createView, updateView } from '../notion/mcp-client.js';
+import { FOOTER_SENTINEL } from '../../constants.js';
 
 // ── select → status 속성 자동 변환 ───────────────────────────────
 // Notion "expected to be status" 오류 발생 시 { select: { name } } → { status: { name } } 변환
@@ -57,31 +58,22 @@ export function startNotionWorker(): void {
             hour: '2-digit', minute: '2-digit',
           });
 
-          const sentinel = '<!-- meeting-end-marker -->';
+          const sentinel = FOOTER_SENTINEL;
           const sectionContent = `### ${time}\n\n${markdown}`;
 
           // sentinel 앞에 삽입 (기존 내용 보존)
-          try {
-            await notionFetch(`/pages/${pageId}/markdown`, {
-              method: 'PATCH',
-              body: JSON.stringify({
-                type: 'update_content',
-                update_content: {
+          await notionFetch(`/pages/${pageId}/markdown`, {
+            method: 'PATCH',
+            body: JSON.stringify({
+              type: 'update_content',
+              update_content: {
+                content_updates: [{
                   old_str: sentinel,
                   new_str: `${sectionContent}\n\n${sentinel}`,
-                },
-              }),
-            });
-          } catch {
-            // sentinel 없으면 끝에 append
-            await notionFetch(`/pages/${pageId}/markdown`, {
-              method: 'PATCH',
-              body: JSON.stringify({
-                type: 'insert_content',
-                insert_content: { content: sectionContent },
-              }),
-            });
-          }
+                }],
+              },
+            }),
+          });
 
           return { pageId, section };
         }

@@ -1,4 +1,5 @@
 import { notionFetch } from './client.js';
+import { FOOTER_SENTINEL } from '../../constants.js';
 
 // 2026-03-11: archived → in_trash
 export interface PageResponse {
@@ -67,36 +68,26 @@ export async function replacePageMarkdown(
 }
 
 /**
- * 페이지 하단에 마크다운 섹션을 append (기존 내용 보존).
- * Notion Markdown API의 update_content 타입 사용.
- * sentinel 문자열이 없으면 replace_content로 폴백한다.
+ * 페이지의 sentinel 위에 마크다운 섹션을 삽입 (기존 내용 보존).
+ * Notion Markdown API의 update_content + content_updates 배열 형식 사용.
  */
 export async function appendPageMarkdown(
   pageId:   string,
   content:  string,
-  sentinel: string = '<!-- meeting-end-marker -->',
+  sentinel: string = FOOTER_SENTINEL,
 ): Promise<void> {
-  try {
-    await notionFetch(`/pages/${pageId}/markdown`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        type: 'update_content',
-        update_content: {
+  await notionFetch(`/pages/${pageId}/markdown`, {
+    method: 'PATCH',
+    body: JSON.stringify({
+      type: 'update_content',
+      update_content: {
+        content_updates: [{
           old_str: sentinel,
-          new_str: `${content}\n${sentinel}`,
-        },
-      }),
-    });
-  } catch {
-    // sentinel 없거나 update_content 미지원 → 끝에 insert_content 폴백
-    await notionFetch(`/pages/${pageId}/markdown`, {
-      method: 'PATCH',
-      body: JSON.stringify({
-        type: 'insert_content',
-        insert_content: { content },
-      }),
-    });
-  }
+          new_str: `${content}\n\n${sentinel}`,
+        }],
+      },
+    }),
+  });
 }
 
 /**

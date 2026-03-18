@@ -3,6 +3,19 @@ import type { SemanticMap } from '../ai/semantic-mapper.js';
 
 // ── 공개 타입 ─────────────────────────────────────────────────────
 
+/** 속성별 검색용 메타데이터 (인덱싱 시 1회 생성) */
+export interface PropertySearchMeta {
+  value:     string;
+  /** 상태 의미 분류: not_started | in_progress | done | undefined */
+  semantic?: string | undefined;
+  /** relation 대상 pageId 목록 */
+  pageIds?:  string[];
+  /** people userId 목록 */
+  userIds?:  string[];
+  /** 검색 가능한 모든 별칭 */
+  aliases:   string[];
+}
+
 export interface IndexedItem {
   pageId:          string;
   title:           string;
@@ -11,6 +24,8 @@ export interface IndexedItem {
   dataSourceId:    string;
   /** 모든 값은 string | null (배열은 ", "로 join, relation은 대상 제목으로 resolve) */
   properties:      Record<string, string | null>;
+  /** 속성별 검색 메타데이터 (별칭, semantic 등) */
+  searchMeta:      Record<string, PropertySearchMeta>;
 }
 
 export interface ResolvedFilter {
@@ -78,6 +93,72 @@ function levenshtein(a: string, b: string): number {
   return prev[alen]!;
 }
 
+// ── 별칭 생성 유틸리티 ──────────────────────────────────────────────
+
+const KOREAN_NUMS: Record<string, string> = {
+  일: '1', 이: '2', 삼: '3', 사: '4', 오: '5',
+  육: '6', 칠: '7', 팔: '8', 구: '9', 십: '10',
+};
+
+/**
+ * 텍스트에서 검색 가능한 별칭 목록 생성.
+ * "아지토 스프린트 2차" → ["아지토 스프린트 2차", "아지토스프린트2차", "스프린트2차", "2차"]
+ */
+function generateTextAliases(name: string): string[] {
+  if (!name) return [];
+  const aliases = new Set<string>();
+  aliases.add(name);
+  aliases.add(name.replace(/\s+/g, ''));
+
+  // 숫자+접미 패턴: "2차", "3번" 등
+  const numMatch = name.match(/(\d+)\s*(?:차|번|호|기|회|주차?)/);
+  if (numMatch?.[0]) {
+    aliases.add(numMatch[0].replace(/\s+/g, ''));
+  }
+
+  // 한글 숫자 → 아라비아: "삼차" → "3차"
+  for (const [kr, num] of Object.entries(KOREAN_NUMS)) {
+    if (name.includes(kr + '차')) aliases.add(num + '차');
+    if (name.includes(kr + '번')) aliases.add(num + '번');
+  }
+
+  // 마지막 단어 / 후반부 약칭
+  const parts = name.split(/\s+/);
+  if (parts.length > 1) {
+    aliases.add(parts[parts.length - 1]!);          // "2차"
+    aliases.add(parts.slice(1).join(''));             // "스프린트2차"
+  }
+
+  return [...aliases];
+}
+
+/** 상태값 + semantic → 검색 별칭 */
+function generateStatusAliases(value: string, semantic: string | undefined): string[] {
+  const aliases = new Set<string>();
+  aliases.add(value);
+  aliases.add(value.replace(/\s+/g, ''));
+
+  if (semantic) {
+    aliases.add(semantic);
+    const SEMANTIC_KR: Record<string, string[]> = {
+      not_started: ['미시작', 'todo', '할일', '시작전'],
+      in_progress: ['진행중', '진행', 'doing', '작업중'],
+      done:        ['완료', '끝', '완성', 'done', '종료'],
+    };
+    SEMANTIC_KR[semantic]?.forEach((a) => aliases.add(a));
+  }
+
+  return [...aliases];
+}
+
+/** 사람 이름 → 검색 별칭 ("김성은" → ["김성은", "성은"]) */
+function generateNameAliases(name: string): string[] {
+  if (!name) return [];
+  const aliases = [name];
+  if (name.length >= 2) aliases.push(name.substring(1));
+  return aliases;
+}
+
 // ── 속성값 → string | null ────────────────────────────────────────
 
 function extractStringValue(
@@ -143,20 +224,84 @@ function extractStringValue(
 // ── 페이지 배열 → IndexedItem 변환 ───────────────────────────────
 
 function convertPages(
-  pages:       RawPage[],
-  dbName:      string,
+  pages:        RawPage[],
+  dbName:       string,
   dataSourceId: string,
-  titleCache:  Map<string, string>,
+  titleCache:   Map<string, string>,
+  semanticMap:  SemanticMap | null,
 ): IndexedItem[] {
+  const statusFlow = semanticMap?.databases[dbName]?.statusFlow ?? null;
+
   return pages.map((page): IndexedItem => {
     const props  = page.properties ?? {};
     let   title  = '';
     const properties: Record<string, string | null> = {};
+    const searchMeta: Record<string, PropertySearchMeta> = {};
 
     for (const [name, val] of Object.entries(props)) {
-      const s = extractStringValue(val, titleCache);
+      const type = val['type'] as string | undefined;
+      const s    = extractStringValue(val, titleCache);
       properties[name] = s;
-      if (val['type'] === 'title' && s) title = s;
+      if (type === 'title' && s) title = s;
+
+      // searchMeta 생성
+      if (!s || !type) continue;
+
+      switch (type) {
+        case 'status': {
+          let semantic: string | undefined;
+          if (statusFlow) {
+            if (statusFlow.notStarted.includes(s))   semantic = 'not_started';
+            else if (statusFlow.inProgress.includes(s)) semantic = 'in_progress';
+            else if (statusFlow.done.includes(s))       semantic = 'done';
+          }
+          searchMeta[name] = {
+            value:    s,
+            semantic,
+            aliases:  generateStatusAliases(s, semantic),
+          };
+          break;
+        }
+
+        case 'select':
+        case 'multi_select': {
+          const values = s.split(', ');
+          searchMeta[name] = {
+            value:   s,
+            aliases: values.flatMap(generateTextAliases),
+          };
+          break;
+        }
+
+        case 'relation': {
+          // s는 이미 titleCache로 resolve된 제목 문자열
+          const arr    = val['relation'] as Array<{ id: string }> | undefined;
+          const pIds   = arr?.map((r) => r.id) ?? [];
+          const titles = s.split(', ');
+          searchMeta[name] = {
+            value:   s,
+            pageIds: pIds,
+            aliases: titles.flatMap(generateTextAliases),
+          };
+          break;
+        }
+
+        case 'people': {
+          const arr  = val['people'] as Array<{ id?: string; name?: string }> | undefined;
+          const uIds = arr?.map((p) => p.id).filter(Boolean) as string[] ?? [];
+          const names = s.split(', ');
+          searchMeta[name] = {
+            value:   s,
+            userIds: uIds,
+            aliases: names.flatMap(generateNameAliases),
+          };
+          break;
+        }
+
+        // date, number 등은 별칭 불필요 — 원본 값으로 비교
+        default:
+          break;
+      }
     }
 
     return {
@@ -166,6 +311,7 @@ function convertPages(
       dbName,
       dataSourceId,
       properties,
+      searchMeta,
     };
   });
 }
@@ -311,7 +457,7 @@ export class ItemIndex {
     // relation 타이틀 일괄 해결
     await resolveRelationIds(pages, this.titleCache);
 
-    const converted = convertPages(pages, dbName, dataSourceId, this.titleCache);
+    const converted = convertPages(pages, dbName, dataSourceId, this.titleCache, this.semanticMap);
 
     // titleCache에 이 DB 항목들의 pageId → title도 등록 (다른 DB의 relation 해결에 활용)
     for (const item of converted) {
@@ -455,7 +601,7 @@ export class ItemIndex {
   }
 
   private _matchFilter(item: IndexedItem, f: ResolvedFilter): boolean {
-    // semantic 필터 (statusFlow 기반)
+    // semantic 필터 — searchMeta.semantic으로 즉시 판정
     if (f.semantic) {
       return this._matchSemantic(item, f.prop, f.semantic);
     }
@@ -465,8 +611,9 @@ export class ItemIndex {
       return this._matchDateRange(item, f.prop, f.dateRange);
     }
 
-    const raw = item.properties[f.prop];
-    const val = raw ?? null;
+    const raw  = item.properties[f.prop];
+    const meta = item.searchMeta[f.prop];
+    const val  = raw ?? null;
 
     if (val === null) return f.op === 'not_equals';
 
@@ -474,12 +621,33 @@ export class ItemIndex {
     const fval = f.value ?? '';
 
     switch (op) {
-      case 'equals':
-        return val === fval;
+      case 'equals': {
+        // 1. 원본 값 정확 매칭
+        if (val === fval) return true;
+        // 2. 정규화 정확 매칭
+        if (normalize(val) === normalize(fval)) return true;
+        // 3. searchMeta 별칭 매칭
+        if (meta?.aliases) {
+          const nf = normalize(fval);
+          if (meta.aliases.some((a) => a === fval || normalize(a) === nf)) return true;
+        }
+        return false;
+      }
       case 'not_equals':
-        return val !== fval;
-      case 'contains':
-        return val.toLowerCase().includes(fval.toLowerCase());
+        return val !== fval && normalize(val) !== normalize(fval);
+      case 'contains': {
+        const nfval = normalize(fval);
+        // 1. 원본 값 부분 매칭
+        if (val.toLowerCase().includes(fval.toLowerCase())) return true;
+        // 2. searchMeta 별칭에서 부분 매칭
+        if (meta?.aliases) {
+          if (meta.aliases.some((a) => {
+            const na = normalize(a);
+            return na.includes(nfval) || nfval.includes(na);
+          })) return true;
+        }
+        return false;
+      }
       case 'after':
         return val.slice(0, 10) > fval.slice(0, 10);
       case 'before':
@@ -514,9 +682,22 @@ export class ItemIndex {
     const val = item.properties[prop];
     if (val === null) return false;
 
+    // searchMeta에 semantic이 있으면 즉시 판정 (인덱싱 시 계산 완료)
+    const meta = item.searchMeta[prop];
+    if (meta?.semantic) {
+      switch (semantic) {
+        case 'done':        return meta.semantic === 'done';
+        case 'not_done':    return meta.semantic !== 'done';
+        case 'in_progress': return meta.semantic === 'in_progress';
+        case 'not_started': return meta.semantic === 'not_started';
+        default:            return false;
+      }
+    }
+
+    // searchMeta 없음 → statusFlow 직접 참조 폴백
     const flow = this._getStatusFlow(item.dbName);
     if (!flow) {
-      // SemanticMap 없음 → 단순 문자열 휴리스틱
+      // SemanticMap도 없음 → 문자열 휴리스틱
       const v = (val ?? '').toLowerCase();
       switch (semantic) {
         case 'done':        return v.includes('완료') || v.includes('done')  || v.includes('종료');
@@ -553,21 +734,44 @@ export class ItemIndex {
     const item = this.pageIndex.get(pageId);
     if (!item) return;
 
-    // title 변경이 있으면 titleIndex 재등록
-    const newTitle = changes[Object.keys(changes).find(
-      (k) => item.properties[k] !== undefined && changes[k] !== null,
-    ) ?? ''];
+    // properties 적용 + searchMeta 재생성
+    for (const [k, v] of Object.entries(changes)) {
+      item.properties[k] = v;
 
-    const titlePropChange = Object.entries(changes).find(([, v]) => v !== null);
-    if (titlePropChange) {
-      // 속성 업데이트
-      for (const [k, v] of Object.entries(changes)) {
-        item.properties[k] = v;
+      // searchMeta 갱신: status 속성이면 semantic 재분류
+      if (v !== null) {
+        const existingMeta = item.searchMeta[k];
+        if (existingMeta?.semantic !== undefined) {
+          // status 속성 — semantic 재분류
+          const flow = this._getStatusFlow(item.dbName);
+          let semantic: string | undefined;
+          if (flow) {
+            if (flow.notStarted.includes(v))   semantic = 'not_started';
+            else if (flow.inProgress.includes(v)) semantic = 'in_progress';
+            else if (flow.done.includes(v))       semantic = 'done';
+          }
+          item.searchMeta[k] = {
+            value:    v,
+            semantic,
+            aliases:  generateStatusAliases(v, semantic),
+          };
+        } else {
+          // 기타 속성 — 기본 텍스트 별칭으로 갱신
+          item.searchMeta[k] = {
+            value:   v,
+            aliases: generateTextAliases(v),
+          };
+        }
+      } else {
+        delete item.searchMeta[k];
       }
     }
 
-    // title 재추출 (title 속성이 변경된 경우)
-    // 단순 구현: changes 중 현재 title과 다른 값이 있으면 갱신
+    // title 변경 감지 및 titleIndex 갱신
+    const newTitle = Object.entries(changes).find(
+      ([, v]) => v !== null && v !== item.title,
+    )?.[1];
+
     if (newTitle && newTitle !== item.title) {
       // 구 titleIndex 제거
       const old = this.titleIndex.get(item.normalizedTitle);
@@ -577,18 +781,13 @@ export class ItemIndex {
         else this.titleIndex.delete(item.normalizedTitle);
       }
 
-      item.title          = newTitle;
+      item.title           = newTitle;
       item.normalizedTitle = normalize(newTitle);
       this.titleCache.set(pageId, newTitle);
 
       const bucket = this.titleIndex.get(item.normalizedTitle) ?? [];
       bucket.push(item);
       this.titleIndex.set(item.normalizedTitle, bucket);
-    }
-
-    // properties 일괄 적용
-    for (const [k, v] of Object.entries(changes)) {
-      item.properties[k] = v;
     }
   }
 

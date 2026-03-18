@@ -9,8 +9,13 @@ import { createPageWithMarkdown, getPage } from './services/notion/pages.js';
 import { registerSession, unregisterSession, enqueue, markSessionHasKnowledge } from './services/queue/notionQueue.js';
 import { loadConfig, patchConfig } from './services/config.js';
 import { takePageSnapshot, type PageSnapshot } from './services/notion/page-snapshot.js';
-import { KnowledgeSession } from './services/notion/knowledge-session.js';
+import { KnowledgeSession, fetchSampleItems } from './services/notion/knowledge-session.js';
 import type { ParsedCommand } from '@notion-ai/shared';
+import { FOOTER_SENTINEL, BANNER_RECORDING, ATTENDEE_PLACEHOLDER } from './constants.js';
+import { parsePageStructure } from './services/notion/schema-parser.js';
+import { generateSemanticMap, buildFallbackSemanticMap } from './services/ai/semantic-mapper.js';
+import { getCachedSemanticMap, cacheSemanticMap } from './services/notion/semantic-cache.js';
+import { saveSemanticMapToNotion, hashStructure } from './services/notion/semantic-page.js';
 
 // ── Deepgram URL ──────────────────────────────────────────────────
 
@@ -45,29 +50,60 @@ interface DeepgramResult {
 
 // ── 회의록 초기 템플릿 ────────────────────────────────────────────
 
-function buildMeetingTemplate(title: string): string {
+function buildMeetingTemplate(_title: string): string {
   const date = new Date().toLocaleDateString('ko-KR', {
     year: 'numeric', month: 'long', day: 'numeric', weekday: 'long',
   });
   return [
-    `> 🔴 ${date} 녹음 진행 중...`,
+    `${BANNER_RECORDING.replace('녹음 진행 중...', `${date} 녹음 진행 중...`)}`,
     '',
     '## 참석자',
     '',
-    '_(자동 감지 시 업데이트)_',
+    ATTENDEE_PLACEHOLDER,
     '',
-    '## 실시간 기록',
+    '## 📌 실시간 기록',
     '',
-    '_(음성 명령 결과와 주요 이벤트가 여기에 실시간 추가됩니다)_',
-    '',
-    '---',
-    '<!-- live-section-end -->',
-    '',
-    '---',
-    '<!-- meeting-end-marker -->',
+    FOOTER_SENTINEL,
   ].join('\n');
 }
 
+
+// ── 시맨틱 맵 백그라운드 프리페치 ─────────────────────────────────
+
+/**
+ * workspace_config 수신 직후 캐시가 없을 때 백그라운드에서 SemanticMap을 미리 생성.
+ * KnowledgeSession.initialize() Phase B가 캐시 히트로 빠르게 완료됨.
+ * 레이스 컨디션 방지를 위해 시작 시 캐시를 재확인.
+ */
+async function prefetchSemanticMap(parentPageId: string): Promise<void> {
+  // 재확인 — 동시 요청으로 이미 채워진 경우 스킵
+  const existing = await getCachedSemanticMap(parentPageId);
+  if (existing) {
+    console.log(`[proxy/prefetch] 캐시 이미 존재 — 스킵: ${parentPageId}`);
+    return;
+  }
+
+  const structure = await parsePageStructure(parentPageId);
+  const sampleMap = await fetchSampleItems(structure.databases);
+
+  let map = await generateSemanticMap(structure, sampleMap);
+  if (Object.keys(map.databases).length === 0) {
+    map = buildFallbackSemanticMap(structure);
+  }
+
+  map._structureHash = hashStructure(structure);
+  await cacheSemanticMap(parentPageId, map);
+
+  // Notion 페이지 저장 — fire-and-forget
+  saveSemanticMapToNotion(parentPageId, map, structure).catch((err) =>
+    console.warn('[proxy/prefetch] Notion 저장 실패 (non-critical):', String(err)),
+  );
+
+  console.log(
+    `[proxy/prefetch] 완료: ${parentPageId} ` +
+    `(DB ${Object.keys(map.databases).length}개, 어휘 ${Object.keys(map.vocabulary).length}개)`,
+  );
+}
 
 // ── Deepgram 프록시 생성 ──────────────────────────────────────────
 
@@ -316,6 +352,19 @@ export function createDeepgramProxy(port: number): WebSocketServer {
           // ── parentPageId 사전 검증 ─────────────────────────────
           // 404 or in_trash → 명확한 에러를 클라이언트에 전달하고 페이지 생성 중단
           const parentId = workspaceConfig.meetingNotesParentId;
+
+          // 캐시 없으면 백그라운드 프리페치 시작 (검증/KnowledgeSession 초기화와 병렬)
+          getCachedSemanticMap(parentId).then((cached) => {
+            if (cached) {
+              console.log(`[proxy] 시맨틱 맵 캐시 히트 (프리페치 스킵): ${parentId}`);
+            } else {
+              console.log(`[proxy] 시맨틱 맵 캐시 없음 — 백그라운드 프리페치 시작: ${parentId}`);
+              prefetchSemanticMap(parentId).catch((err) =>
+                console.warn('[proxy] 프리페치 실패 (non-critical):', String(err)),
+              );
+            }
+          }).catch(() => { /* non-critical */ });
+
           const parentPage = await getPage(parentId).catch(() => null);
           if (!parentPage || parentPage.in_trash) {
             const reason = !parentPage

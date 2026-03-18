@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { processTranscript, generateFinalSummary } from '../services/ai/agent.js';
 import { loadConfig } from '../services/config.js';
 import { replacePageMarkdown, appendPageMarkdown, createPageWithMarkdown, getPage } from '../services/notion/pages.js';
+import { FOOTER_SENTINEL, BANNER_RECORDING } from '../constants.js';
 import { notionFetch } from '../services/notion/client.js';
 import { createView, MCP_VIEWS_ENABLED } from '../services/notion/mcp-client.js';
 import { notionQueue } from '../services/queue/notionQueue.js';
@@ -384,8 +385,10 @@ meetings.post('/finalize', async (c) => {
             body: JSON.stringify({
               type: 'update_content',
               update_content: {
-                old_str: '> 🔴',
-                new_str: `> ✅ 회의 종료 | ${durationStr} | ${speakers.size}명 참석`,
+                content_updates: [{
+                  old_str: BANNER_RECORDING,
+                  new_str: `> ✅ 회의 종료 | ${durationStr} | ${speakers.size}명 참석`,
+                }],
               },
             }),
           });
@@ -393,26 +396,31 @@ meetings.post('/finalize', async (c) => {
           console.warn('[finalize] status banner update failed (non-critical)');
         }
 
-        // 2. 최종 요약을 meeting-end-marker 앞에 삽입
-        const summarySection = [
-          '## 📝 최종 요약',
-          '',
-          summaryText || '_요약 없음_',
-          '',
-          '---',
-          '<!-- meeting-end-marker -->',
-        ].join('\n');
+        // 2. 최종 요약을 FOOTER_SENTINEL 앞에 삽입
+        if (!summaryText || !summaryText.trim()) {
+          console.log('[finalize] summary 비어있음, append 스킵');
+        } else {
+          const summarySection = [
+            '## 📝 최종 요약',
+            '',
+            summaryText,
+            '',
+            FOOTER_SENTINEL,
+          ].join('\n');
 
-        await notionFetch(`/pages/${targetPageId}/markdown`, {
-          method: 'PATCH',
-          body: JSON.stringify({
-            type: 'update_content',
-            update_content: {
-              old_str: '---\n<!-- meeting-end-marker -->',
-              new_str: summarySection,
-            },
-          }),
-        });
+          await notionFetch(`/pages/${targetPageId}/markdown`, {
+            method: 'PATCH',
+            body: JSON.stringify({
+              type: 'update_content',
+              update_content: {
+                content_updates: [{
+                  old_str: FOOTER_SENTINEL,
+                  new_str: summarySection,
+                }],
+              },
+            }),
+          });
+        }
 
         finalPageId  = targetPageId;
         finalPageUrl = page.url as string ?? finalPageUrl;

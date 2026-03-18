@@ -15,6 +15,8 @@ const COMMAND_META: Record<CommandType, {
   create_items:      { label: '생성',    color: '#9065b0', actionLabel: '생성' },
   update_properties: { label: '속성변경', color: '#d44c47', actionLabel: '변경' },
   navigate:          { label: '열기',    color: '#6b7280', actionLabel: '이동' },
+  fetch_page:        { label: '페이지조회', color: '#2270e0' },
+  query_sub_db:      { label: 'DB조회',  color: '#2270e0' },
 };
 
 // ── 명령 요약 텍스트 ──────────────────────────────────────────────
@@ -54,6 +56,15 @@ function getCommandSummary(entry: CommandToastEntry): { primary: string; seconda
     }
     case 'navigate':
       return { primary: `'${command.targetQuery ?? '페이지'}' 열기` };
+    case 'fetch_page':
+      return { primary: `'${command.targetQuery ?? '페이지'}' 내용 조회` };
+    case 'query_sub_db':
+      return {
+        primary:   `${command.targetDb ?? '하위 DB'} 조회`,
+        secondary: command.filterConditions?.map((f) =>
+          f.semantic ?? `${f.prop} ${f.op === 'date_range' ? '날짜범위' : '='} ${f.value ?? ''}`
+        ).join(', '),
+      };
     default:
       return { primary: command.commandType as string };
   }

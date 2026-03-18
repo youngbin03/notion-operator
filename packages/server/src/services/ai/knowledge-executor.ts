@@ -53,6 +53,7 @@ function matchCondition(
     case 'equals':     return val === expected;
     case 'not_equals': return val !== expected;
     case 'contains':   return val.includes(expected);
+    default:           return false;
   }
 }
 
