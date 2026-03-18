@@ -1,7 +1,8 @@
-import { createPageWithMarkdown } from './pages.js';
+import { createPageWithMarkdown, replacePageMarkdown } from './pages.js';
 import {
   getDatabase,
   queryDatabase,
+  createDatabaseItem,
   createDataSourceItem,
   updateDatabaseItem,
 } from './databases.js';
@@ -17,6 +18,8 @@ import { patchConfig } from '../config.js';
 
 export interface WorkspaceConfig {
   parentPageId:       string;
+  /** 녹음 시작 시 생성된 회의록 서브페이지 ID. 설정 시 새 페이지 생성 대신 기존 페이지를 교체. */
+  meetingPageId?:     string;
   kanbanDbId?:        string;
   kanbanDbSchema?:    DbSchema;
   actionItemsDbId?:   string;
@@ -24,31 +27,29 @@ export interface WorkspaceConfig {
   teamMembers?:       Array<{ transcriptName: string; notionUserId?: string; notionUserName?: string }>;
 }
 
-// ── 세션 캐시: DB ID → data source ID 매핑 ────────────────────────
-const dataSourceCache = new Map<string, string>();
+// ── DB ID로 row 생성: database_id 우선, 실패 시 data_source_id 폴백 ──
+//
+// resolveDataSourceId(dbId) → data_sources[0].id 로 변환하면 원본 DB 스키마와
+// 속성명이 불일치하는 문제가 발생함. database_id를 그대로 사용하는 것이 안전함.
 
-/**
- * DB ID 또는 data_source_id 모두 처리.
- * - 스캔에서 저장된 ID가 data_source_id인 경우: getDatabase() 실패 → ID를 그대로 반환
- * - 스캔에서 저장된 ID가 database_id인 경우: getDatabase() 성공 → data_sources[0].id 반환
- */
-async function resolveDataSourceId(databaseId: string): Promise<string> {
-  if (dataSourceCache.has(databaseId)) return dataSourceCache.get(databaseId)!;
-
+async function createDbRow(
+  dbId: string,
+  properties: Record<string, unknown>,
+): Promise<import('./databases.js').PageResponse> {
   try {
-    const db = await getDatabase(databaseId);
-    const dsId = db.data_sources?.[0]?.id;
-    if (dsId) {
-      dataSourceCache.set(databaseId, dsId);
-      return dsId;
+    // 1차: parent.database_id — 표준 API, 스키마 속성명과 일치
+    return await createDatabaseItem(dbId, properties);
+  } catch (err) {
+    const errStr = String(err);
+    // database_id가 아니거나 data_source_id인 경우에만 폴백
+    if (errStr.includes('validation_error') || errStr.includes('not_found') || errStr.includes('database_id')) {
+      // 이미 property 이름 오류면 폴백해도 같은 실패 → 그대로 throw
+      if (errStr.includes('is not a property that exists')) throw err;
     }
-  } catch {
-    // getDatabase 실패 → ID가 이미 data_source_id일 가능성 높음
+    // 2차: parent.data_source_id 폴백
+    console.warn(`[executor] createDatabaseItem 실패, data_source_id 폴백 (dbId=${dbId}): ${errStr}`);
+    return await createDataSourceItem(dbId, properties);
   }
-
-  // ID를 data_source_id로 간주하고 그대로 사용
-  dataSourceCache.set(databaseId, databaseId);
-  return databaseId;
 }
 
 // ── 지수 백오프 재시도 ───────────────────────────────────────────
@@ -74,6 +75,36 @@ function isPropertyError(err: unknown): boolean {
   return s.includes('is not a property that exists') || s.includes('validation_error');
 }
 
+// ── 상태값 퍼지 매칭 ─────────────────────────────────────────────────
+// AI가 보낸 값("진행중")이 DB 옵션("진행 중")과 다를 수 있으므로 정규화 후 매칭
+
+function normalizeStatus(s: string): string {
+  return s.replace(/\s+/g, '').toLowerCase();
+}
+
+/**
+ * options 중에서 value와 가장 유사한 옵션을 반환.
+ * 완전 일치 → 공백 제거 일치 → 포함 관계 순으로 시도.
+ * 일치하는 값이 없으면 value를 그대로 반환 (Notion이 validation error를 내게 됨).
+ */
+function fuzzyMatchStatus(value: string, options: string[]): string {
+  if (!options.length) return value;
+  // 1. 완전 일치
+  if (options.includes(value)) return value;
+  // 2. 공백/대소문자 정규화 후 일치
+  const normalized = normalizeStatus(value);
+  const found = options.find((o) => normalizeStatus(o) === normalized);
+  if (found) return found;
+  // 3. 정규화 포함 관계 (value가 option을 포함하거나 그 반대)
+  const partial = options.find(
+    (o) => normalizeStatus(o).includes(normalized) || normalized.includes(normalizeStatus(o)),
+  );
+  if (partial) return partial;
+  // 매칭 실패: 원본 반환
+  console.warn(`[executor] fuzzyMatchStatus: "${value}" not matched in [${options.join(', ')}]`);
+  return value;
+}
+
 // ── 스키마 기반 속성 빌더 ────────────────────────────────────────────
 
 function buildKanbanProperties(
@@ -84,9 +115,13 @@ function buildKanbanProperties(
   const titleField  = schema?.titleProp  ?? '작업';
   const statusField = schema?.statusProp ?? { name: '상태', valueType: 'select' as const };
 
+  const resolvedStatus = statusField.options?.length
+    ? fuzzyMatchStatus(newStatus, statusField.options)
+    : newStatus;
+
   const statusValue = statusField.valueType === 'status'
-    ? { status: { name: newStatus } }
-    : { select: { name: newStatus } };
+    ? { status: { name: resolvedStatus } }
+    : { select: { name: resolvedStatus } };
 
   console.log(`[executor] kanban props: title="${titleField}", status="${statusField.name}"(${statusField.valueType})`);
 
@@ -232,6 +267,19 @@ export async function executeNotionAction(
           ...inp.sections.flatMap((s) => [`## ${s.heading}`, '', s.content_markdown, '']),
         ].join('\n');
 
+        // 녹음 시작 시 이미 생성된 서브페이지가 있으면 교체, 없으면 새로 생성
+        if (config.meetingPageId) {
+          await replacePageMarkdown(config.meetingPageId, md);
+          const pageUrl = `https://www.notion.so/${config.meetingPageId.replace(/-/g, '')}`;
+          console.log(`[executor] create_meeting_note: replaced existing page ${config.meetingPageId}`);
+          return {
+            type: 'create_meeting_note',
+            status: 'ok',
+            detail: inp.title,
+            pageUrl,
+          };
+        }
+
         const page = await createPageWithMarkdown(config.parentPageId, inp.title, md);
         return {
           type: 'create_meeting_note',
@@ -244,21 +292,23 @@ export async function executeNotionAction(
       case 'update_kanban_status': {
         const inp = normalizeKanbanStatusInput(input) as unknown as UpdateKanbanStatusInput;
 
-        // ── 칸반 DB data_source_id 확보 ──────────────────────────
-        let dataSourceId: string;
+        // ── 칸반 DB ID 확보 ───────────────────────────────────────
+        let kanbanDbId: string;
         try {
           if (config.kanbanDbId) {
-            dataSourceId = await resolveDataSourceId(config.kanbanDbId);
+            kanbanDbId = config.kanbanDbId;
           } else {
             const setup = await getOrCreateKanbanDb(config.parentPageId);
-            dataSourceId = setup.dataSourceId;
+            kanbanDbId = setup.databaseId;
             config.kanbanDbId = setup.databaseId;
+            if (setup.schema && !config.kanbanDbSchema) config.kanbanDbSchema = setup.schema;
             await patchConfig({ kanbanDbId: setup.databaseId });
           }
         } catch {
           const setup = await getOrCreateKanbanDb(config.parentPageId);
-          dataSourceId = setup.dataSourceId;
+          kanbanDbId = setup.databaseId;
           config.kanbanDbId = setup.databaseId;
+          if (setup.schema && !config.kanbanDbSchema) config.kanbanDbSchema = setup.schema;
           await patchConfig({ kanbanDbId: setup.databaseId });
         }
 
@@ -266,7 +316,7 @@ export async function executeNotionAction(
         const titlePropForQuery = config.kanbanDbSchema?.titleProp ?? '작업';
         let res: { results: { id: string }[] } = { results: [] };
         try {
-          res = await queryDatabase(dataSourceId, {
+          res = await queryDatabase(kanbanDbId, {
             property: titlePropForQuery,
             title: { contains: inp.item_title },
           });
@@ -278,7 +328,7 @@ export async function executeNotionAction(
         const kanbanProps = buildKanbanProperties(inp.item_title, inp.new_status, config.kanbanDbSchema);
 
         if (res.results.length === 0) {
-          await createDataSourceItem(dataSourceId, kanbanProps);
+          await createDbRow(kanbanDbId, kanbanProps);
           return {
             type: 'update_kanban_status',
             status: 'ok',
@@ -288,9 +338,12 @@ export async function executeNotionAction(
 
         // 기존 항목 status 필드만 업데이트
         const statusField = config.kanbanDbSchema?.statusProp ?? { name: '상태', valueType: 'select' as const };
+        const resolvedStatus = statusField.options?.length
+          ? fuzzyMatchStatus(inp.new_status, statusField.options)
+          : inp.new_status;
         const statusUpdate = statusField.valueType === 'status'
-          ? { status: { name: inp.new_status } }
-          : { select: { name: inp.new_status } };
+          ? { status: { name: resolvedStatus } }
+          : { select: { name: resolvedStatus } };
         await updateDatabaseItem(res.results[0]!.id, { [statusField.name]: statusUpdate });
 
         return {
@@ -303,21 +356,23 @@ export async function executeNotionAction(
       case 'add_action_item': {
         const inp = normalizeActionItemInput(input) as unknown as AddActionItemInput;
 
-        // ── 액션 아이템 DB data_source_id 확보 ───────────────────
-        let dataSourceId: string;
+        // ── 액션 아이템 DB ID 확보 ────────────────────────────────
+        let actionDbId: string;
         try {
           if (config.actionItemsDbId) {
-            dataSourceId = await resolveDataSourceId(config.actionItemsDbId);
+            actionDbId = config.actionItemsDbId;
           } else {
             const setup = await getOrCreateActionItemsDb(config.parentPageId);
-            dataSourceId = setup.dataSourceId;
+            actionDbId = setup.databaseId;
             config.actionItemsDbId = setup.databaseId;
+            if (setup.schema && !config.actionItemsDbSchema) config.actionItemsDbSchema = setup.schema;
             await patchConfig({ actionItemsDbId: setup.databaseId });
           }
         } catch {
           const setup = await getOrCreateActionItemsDb(config.parentPageId);
-          dataSourceId = setup.dataSourceId;
+          actionDbId = setup.databaseId;
           config.actionItemsDbId = setup.databaseId;
+          if (setup.schema && !config.actionItemsDbSchema) config.actionItemsDbSchema = setup.schema;
           await patchConfig({ actionItemsDbId: setup.databaseId });
         }
 
@@ -325,7 +380,7 @@ export async function executeNotionAction(
           inp.title, inp.assignee, inp.due_date, inp.priority, config.actionItemsDbSchema,
         );
 
-        await createDataSourceItem(dataSourceId, actionProps);
+        await createDbRow(actionDbId, actionProps);
 
         return {
           type: 'add_action_item',
@@ -362,20 +417,11 @@ export async function enqueueNotionAction(
         return;
       }
 
-      let dataSourceId: string;
-      try {
-        dataSourceId = await resolveDataSourceId(config.actionItemsDbId);
-      } catch {
-        const setup = await getOrCreateActionItemsDb(config.parentPageId);
-        dataSourceId = setup.dataSourceId;
-        config.actionItemsDbId = setup.databaseId;
-      }
-
       const inp = normalizeActionItemInput(input) as unknown as AddActionItemInput;
       await enqueue({
         type: 'create-db-item',
         sessionId,
-        dataSourceId,
+        dataSourceId: config.actionItemsDbId,  // 원본 DB ID 그대로 사용
         properties: buildActionItemProperties(
           inp.title, inp.assignee, inp.due_date, inp.priority, config.actionItemsDbSchema,
         ),
@@ -389,22 +435,13 @@ export async function enqueueNotionAction(
         return;
       }
 
-      let dataSourceId: string;
-      try {
-        dataSourceId = await resolveDataSourceId(config.kanbanDbId);
-      } catch {
-        const setup = await getOrCreateKanbanDb(config.parentPageId);
-        dataSourceId = setup.dataSourceId;
-        config.kanbanDbId = setup.databaseId;
-      }
-
       const inp = normalizeKanbanStatusInput(input) as unknown as UpdateKanbanStatusInput;
       const titlePropForQuery = config.kanbanDbSchema?.titleProp ?? '작업';
 
       // 기존 항목 찾기
       let existingId: string | null = null;
       try {
-        const res = await queryDatabase(dataSourceId, {
+        const res = await queryDatabase(config.kanbanDbId, {
           property: titlePropForQuery,
           title: { contains: inp.item_title },
         });
@@ -427,7 +464,7 @@ export async function enqueueNotionAction(
         await enqueue({
           type: 'create-db-item',
           sessionId,
-          dataSourceId,
+          dataSourceId: config.kanbanDbId,  // 원본 DB ID 그대로 사용
           properties: buildKanbanProperties(inp.item_title, inp.new_status, config.kanbanDbSchema),
         });
       }

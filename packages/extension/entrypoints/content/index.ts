@@ -29,7 +29,17 @@ export default defineContentScript({
   runAt: 'document_idle',
 
   main() {
+    const isContextValid = () => {
+      try {
+        return !!chrome.runtime?.id;
+      } catch {
+        return false;
+      }
+    };
+
     const sendPageId = (url: string) => {
+      if (!isContextValid()) return;  // 컨텍스트 무효화 시 조용히 종료
+
       const pageId = extractNotionPageId(url);
       if (!pageId) return;
 
@@ -45,6 +55,10 @@ export default defineContentScript({
     // Notion은 SPA — URL 변경 감지
     let lastHref = location.href;
     const observer = new MutationObserver(() => {
+      if (!isContextValid()) {
+        observer.disconnect();  // 컨텍스트 무효화 시 observer 정리
+        return;
+      }
       if (location.href !== lastHref) {
         lastHref = location.href;
         sendPageId(location.href);

@@ -118,7 +118,19 @@ function buildSystemPrompt(config: WorkspaceConfig): string {
   if (config.kanbanDbId) features.push('- update_kanban_status: 진행 상황이 보고된 작업 상태 업데이트');
   if (config.actionItemsDbId) features.push('- add_action_item: 마감일·담당자가 명시된 업무 등록');
 
-  return `너는 스타트업 주간회의의 AI 비서다.
+  // 실제 DB 스키마에서 상태값 추출
+  const kanbanStatusOptions = config.kanbanDbSchema?.statusProp?.options;
+  const actionStatusOptions = config.actionItemsDbSchema?.statusProp?.options;
+
+  const kanbanStatusStr = kanbanStatusOptions?.length
+    ? kanbanStatusOptions.map((o) => `"${o}"`).join(' | ')
+    : '"백로그" | "진행중" | "완료" | "보류"';
+
+  const actionStatusStr = actionStatusOptions?.length
+    ? actionStatusOptions.map((o) => `"${o}"`).join(' | ')
+    : '"Not started" | "In progress" | "Done"';
+
+  return `너는 회의의 AI 비서다.
 전사 텍스트를 분석하여 적절한 도구를 호출하라.
 한국어 전사 텍스트를 처리한다.
 
@@ -126,9 +138,10 @@ function buildSystemPrompt(config: WorkspaceConfig): string {
 
 **Notion 데이터베이스 구조:**
 - 회의록 DB: title, attendees(multi_select), date, summary
-- 칸반보드 DB: title, status(select: 백로그/진행중/완료/보류), assignee(person), sprint
-  - 상태값: "백로그" | "진행중" | "완료" | "보류"
-- 액션 아이템 DB: title, assignee(person), due_date(date), priority(select: high/medium/low), status
+- 칸반보드 DB: title, status(select), assignee, sprint
+  - 상태값 (반드시 이 중 하나만 사용): ${kanbanStatusStr}
+- 액션 아이템 DB: title, assignee, due_date(date), priority(select: high/medium/low), status
+  - 상태값 (반드시 이 중 하나만 사용): ${actionStatusStr}
 
 ## 활성화된 기능
 ${features.join('\n')}

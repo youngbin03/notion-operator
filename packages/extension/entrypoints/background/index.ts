@@ -84,7 +84,8 @@ function setupRecorderInTab() {
 
       // 워크스페이스 설정을 서버에 전달 (회의록 페이지 생성 트리거)
       if ((globalThis as { __wsWorkspaceConfig?: unknown }).__wsWorkspaceConfig) {
-        ws.send(JSON.stringify({
+        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+        ws!.send(JSON.stringify({
           type:   'workspace_config',
           config: (globalThis as { __wsWorkspaceConfig?: unknown }).__wsWorkspaceConfig,
         }));
@@ -173,7 +174,28 @@ function setupRecorderInTab() {
         });
       return true;
     }
-    if (msg.type === 'STOP_RECORDING') { stopRecording(); reply({ ok: true }); }
+    if (msg.type === 'STOP_RECORDING')    { console.log('[tab] STOP_RECORDING received'); stopRecording();  reply({ ok: true }); }
+    if (msg.type === 'PAUSE_RECORDING')   {
+      console.log('[tab] PAUSE_RECORDING received');
+      if (flushTimer) { clearInterval(flushTimer); flushTimer = null; }
+      reply({ ok: true });
+    }
+    if (msg.type === 'RESUME_RECORDING') {
+      console.log('[tab] RESUME_RECORDING received');
+      if (!flushTimer && ws !== null && ws.readyState === WebSocket.OPEN) {
+        const wsRef = ws;
+        flushTimer = setInterval(() => {
+          if (wsRef.readyState !== WebSocket.OPEN || !pcmBuffer.length) return;
+          const total = pcmBuffer.reduce((s, b) => s + b.length, 0);
+          const out = new Int16Array(total);
+          let off = 0;
+          for (const c of pcmBuffer) { out.set(c, off); off += c.length; }
+          pcmBuffer = [];
+          wsRef.send(out.buffer);
+        }, FLUSH_MS);
+      }
+      reply({ ok: true });
+    }
   });
 }
 
@@ -185,10 +207,27 @@ export default defineBackground(() => {
   // ── 아이콘 클릭 → Side Panel 자동 열기 ─────────────────────────
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(console.error);
 
+  // ── 탭 Content Script로 메시지 전송 헬퍼 ────────────────────────
+  const sendToTab = (tabId: number, msg: unknown) => {
+    chrome.tabs.sendMessage(tabId, msg).catch(() => {});
+  };
+
   // ── 메시지 라우팅 ────────────────────────────────────────────────
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     (async () => {
+      // tabId: 메시지에 명시된 값 우선, 없으면 sender.tab.id 사용
+      const senderTabId = sender.tab?.id;
+
       switch (message.type) {
+
+        case 'OPEN_SIDEPANEL': {
+          const tabId = message.tabId ?? senderTabId;
+          if (tabId) {
+            await chrome.sidePanel.open({ tabId }).catch(console.error);
+          }
+          sendResponse({ ok: true });
+          break;
+        }
 
         case 'START_RECORDING': {
           const tabId: number | undefined = message.tabId;
@@ -199,39 +238,129 @@ export default defineBackground(() => {
               type: 'START_RECORDING',
               workspaceConfig: message.workspaceConfig,
             });
+
+            if (res?.ok) {
+              // session storage에 녹음 상태 저장 (오버레이 상태 복구용)
+              await chrome.storage.session.set({
+                isRecording:       true,
+                isPaused:          false,
+                recordingStartedAt: Date.now(),
+              }).catch(() => {});
+
+              // 탭의 Content Script (Overlay)에 브로드캐스트
+              sendToTab(tabId, { type: 'RECORDING_STARTED' });
+
+              // Side Panel에도 브로드캐스트
+              chrome.runtime.sendMessage({ type: 'RECORDING_STARTED' }).catch(() => {});
+
+              // Side Panel 닫기 (Chrome 116+: close() API, fallback: setOptions disabled)
+              try {
+                const sp = chrome.sidePanel as typeof chrome.sidePanel & {
+                  close?: (options: { tabId: number }) => Promise<void>;
+                };
+                if (typeof sp.close === 'function') {
+                  await sp.close({ tabId }).catch(() => {});
+                } else {
+                  await chrome.sidePanel.setOptions({ tabId, enabled: false }).catch(() => {});
+                  // 녹음 종료 후 다시 활성화할 수 있도록 재활성화는 STOP_RECORDING에서 처리
+                }
+              } catch { /* 패널 닫기 실패 → 무시 */ }
+            }
+
             sendResponse(res);
           } catch (e) { sendResponse({ ok: false, error: String(e) }); }
           break;
         }
 
         case 'STOP_RECORDING': {
-          const tabId: number | undefined = message.tabId;
+          const tabId: number | undefined = message.tabId ?? senderTabId;
+          console.log('[bg] STOP_RECORDING received, tabId:', tabId, 'senderTabId:', senderTabId);
           if (!tabId) { sendResponse({ ok: false, error: '탭 ID 없음' }); return; }
           try {
-            await chrome.tabs.sendMessage(tabId, { type: 'STOP_RECORDING' }).catch(() => {});
+            console.log('[bg] forwarding STOP_RECORDING to tab', tabId);
+            await chrome.tabs.sendMessage(tabId, { type: 'STOP_RECORDING' }).catch((e) => {
+              console.warn('[bg] failed to forward STOP_RECORDING to tab:', e);
+            });
+
+            // session storage 초기화
+            await chrome.storage.session.remove(
+              ['isRecording', 'isPaused', 'recordingStartedAt'],
+            ).catch(() => {});
+
+            // 오버레이에 브로드캐스트
+            sendToTab(tabId, { type: 'RECORDING_STOPPED' });
+
+            // Side Panel에도 브로드캐스트
+            chrome.runtime.sendMessage({ type: 'RECORDING_STOPPED' }).catch(() => {});
+
+            // Side Panel 재활성화 (START_RECORDING에서 setOptions로 비활성화했을 경우 복원)
+            await chrome.sidePanel.setOptions({ tabId, enabled: true }).catch(() => {});
+
+            // Side Panel 자동 열기
+            await chrome.sidePanel.open({ tabId }).catch(() => {});
+
+            console.log('[bg] STOP_RECORDING done, broadcasted RECORDING_STOPPED');
             sendResponse({ ok: true });
           } catch (e) { sendResponse({ ok: false, error: String(e) }); }
+          break;
+        }
+
+        case 'PAUSE_RECORDING': {
+          const tabId: number | undefined = message.tabId ?? senderTabId;
+          console.log('[bg] PAUSE_RECORDING received, tabId:', tabId);
+          if (!tabId) { sendResponse({ ok: false, error: '탭 ID 없음' }); return; }
+          console.log('[bg] forwarding PAUSE_RECORDING to tab', tabId);
+          await chrome.tabs.sendMessage(tabId, { type: 'PAUSE_RECORDING' }).catch((e) => {
+            console.warn('[bg] failed to forward PAUSE_RECORDING to tab:', e);
+          });
+          await chrome.storage.session.set({ isPaused: true }).catch(() => {});
+          sendResponse({ ok: true });
+          break;
+        }
+
+        case 'RESUME_RECORDING': {
+          const tabId: number | undefined = message.tabId ?? senderTabId;
+          console.log('[bg] RESUME_RECORDING received, tabId:', tabId);
+          if (!tabId) { sendResponse({ ok: false, error: '탭 ID 없음' }); return; }
+          console.log('[bg] forwarding RESUME_RECORDING to tab', tabId);
+          await chrome.tabs.sendMessage(tabId, { type: 'RESUME_RECORDING' }).catch((e) => {
+            console.warn('[bg] failed to forward RESUME_RECORDING to tab:', e);
+          });
+          await chrome.storage.session.set({ isPaused: false }).catch(() => {});
+          sendResponse({ ok: true });
           break;
         }
 
         case 'TRANSCRIPT':
         case 'RECORDING_ERROR':
           // 주입된 스크립트의 sendMessage가 이미 sidepanel에 직접 도달함
-          // 여기서 relay하면 sidepanel이 2번 수신함 → relay 제거
+          // relay하면 sidepanel이 2번 수신 → relay 제거
           sendResponse({ ok: true });
           break;
 
-        case 'MEETING_EVENT':
+        case 'MEETING_EVENT': {
+          // Side Panel 릴레이
           chrome.runtime.sendMessage({ type: 'MEETING_EVENT', event: message.event }).catch(() => {});
+          // 오버레이 릴레이 (senderTabId 또는 message.tabId)
+          const tabId = message.tabId ?? senderTabId;
+          if (tabId) sendToTab(tabId, { type: 'MEETING_EVENT', event: message.event });
           sendResponse({ ok: true });
           break;
+        }
 
-        case 'NOTION_UPDATE':
+        case 'NOTION_UPDATE': {
           chrome.runtime.sendMessage({
-            type: 'NOTION_UPDATE', status: message.status, action: message.action, detail: message.detail,
+            type: 'NOTION_UPDATE', status: message.status,
+            action: message.action, detail: message.detail,
           }).catch(() => {});
+          const tabId = message.tabId ?? senderTabId;
+          if (tabId) sendToTab(tabId, {
+            type: 'NOTION_UPDATE', status: message.status,
+            action: message.action, detail: message.detail,
+          });
           sendResponse({ ok: true });
           break;
+        }
 
         case 'MEETING_PAGE_CREATED':
           chrome.runtime.sendMessage({
@@ -241,7 +370,6 @@ export default defineBackground(() => {
           break;
 
         case 'CONFIG_UPDATED':
-          // 서버에서 auto-create된 DB ID → chrome.storage 업데이트
           if (message.config) {
             chrome.storage.local.set({ workspaceConfig: message.config }).catch(() => {});
           }

@@ -1,0 +1,11 @@
+@import "tailwindcss";
+
+/* Shadow DOM 기본 리셋 */
+:host {
+  all: initial;
+  display: block;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}

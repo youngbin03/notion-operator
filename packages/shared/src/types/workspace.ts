@@ -50,7 +50,7 @@ export interface DbSchema {
   /** title 타입 속성 이름 (항상 존재) */
   titleProp: string;
   /** 상태/진행 상태 속성 */
-  statusProp?: { name: string; valueType: 'status' | 'select' };
+  statusProp?: { name: string; valueType: 'status' | 'select'; options?: string[] };
   /** 담당자 속성 (rich_text 또는 people) */
   assigneeProp?: { name: string; valueType: 'rich_text' | 'people' };
   /** 날짜 속성 */

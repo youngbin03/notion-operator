@@ -21,6 +21,7 @@ export class TranscriptBuffer {
   private allSegments:         BufferedSegment[] = []; // 세션 전체 누적 (업데이트용)
   private lastClassifiedText = '';
   private lastUpdateIndex    = 0;               // 마지막 업데이트 시 allSegments 길이
+  private classifiedHashes   = new Set<string>();  // 중복 분류 방지용 해시
 
   private classifierTimer: ReturnType<typeof setInterval> | null = null;
   private updaterTimer:    ReturnType<typeof setInterval> | null = null;
@@ -81,9 +82,30 @@ export class TranscriptBuffer {
 
     const event = await classifyTranscript(text, Date.now());
     if (event) {
+      // 중복 분류 방지: extractedData 핵심 필드 기반 해시
+      const dedupKey = this.buildDedupKey(event);
+      if (this.classifiedHashes.has(dedupKey)) {
+        console.log(`[buffer] dedup skip: ${event.type} (${dedupKey})`);
+        return;
+      }
+      this.classifiedHashes.add(dedupKey);
+
       this.onClassifiedEvent(event);
       console.log(`[buffer] classified: ${event.type} (${event.confidence.toFixed(2)})`);
     }
+  }
+
+  /** extractedData 핵심 필드를 조합해 dedup 키 생성 */
+  private buildDedupKey(event: ClassifiedEvent): string {
+    const d = event.extractedData;
+    const parts: string[] = [event.type];
+    // ACTION_ITEM: task+assignee, STATUS_UPDATE: item+status
+    if (d['task'])      parts.push(String(d['task']).slice(0, 30));
+    if (d['item'])      parts.push(String(d['item']).slice(0, 30));
+    if (d['assignee'])  parts.push(String(d['assignee']).slice(0, 15));
+    if (d['status'])    parts.push(String(d['status']).slice(0, 15));
+    if (d['newStatus']) parts.push(String(d['newStatus']).slice(0, 15));
+    return parts.join('|').toLowerCase();
   }
 
   // ── 주기적 업데이트 실행 ─────────────────────────────────────────

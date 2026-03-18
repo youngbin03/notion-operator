@@ -116,12 +116,33 @@ export function notifySession(sessionId: string, msg: unknown): void {
 
 // ── 편의 함수: 큐에 작업 추가 ─────────────────────────────────────
 
+/** dedup 키 생성: 같은 세션에서 동일한 DB 작업 중복 방지 */
+function buildJobId(data: NotionJobData): string | undefined {
+  if (data.type === 'create-db-item') {
+    // 제목 속성에서 dedup 키 추출
+    const titleProp = Object.entries(data.properties).find(
+      ([, v]) => (v as Record<string, unknown>)?.['title'] != null,
+    );
+    if (titleProp) {
+      const titleArr = (titleProp[1] as { title: Array<{ text: { content: string } }> }).title;
+      const titleText = titleArr?.[0]?.text?.content ?? '';
+      if (titleText) return `${data.sessionId}_create_${data.dataSourceId}_${titleText.slice(0, 40).toLowerCase().replace(/[^a-z0-9가-힣]/g, '_')}`;
+    }
+  }
+  if (data.type === 'update-db-item') {
+    return `${data.sessionId}_update_${data.pageId}`;
+  }
+  return undefined;
+}
+
 export async function enqueue(data: NotionJobData): Promise<void> {
   // 뷰 관련 job은 MCP 연결 실패를 감안해 재시도 없이 1회만 시도
   const viewJob = data.type === 'create-view' || data.type === 'update-view';
+  const jobId = buildJobId(data);
 
   await notionQueue.add(data.type as any, data, {  // eslint-disable-line @typescript-eslint/no-explicit-any
     priority: JOB_PRIORITY[data.type],
     ...(viewJob ? { attempts: 1 } : {}),
+    ...(jobId ? { jobId } : {}),  // BullMQ: 같은 jobId면 중복 추가 방지
   });
 }

@@ -10,6 +10,7 @@ declare module "wxt/browser" {
     | "/content-recorder.js"
     | "/content-scripts/content.js"
     | "/offscreen.html"
+    | "/overlay.js"
     | "/permission.html"
     | "/popup.html"
     | "/recorder.js"

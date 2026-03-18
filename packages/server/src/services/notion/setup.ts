@@ -1,14 +1,56 @@
 import { notionFetch } from './client.js';
+import { getDatabase } from './databases.js';
+import type { DbSchema } from '@notion-ai/shared';
 
 export interface DbSetup {
   databaseId: string;
   dataSourceId: string;
+  schema?: DbSchema;
 }
 
 interface DatabaseCreateResponse {
   id: string;
   url: string;
   data_sources?: Array<{ id: string }>;
+}
+
+// ── DB 응답에서 실제 스키마 추출 ─────────────────────────────────
+
+async function extractSchemaFromDb(databaseId: string): Promise<DbSchema | undefined> {
+  try {
+    const db = await getDatabase(databaseId);
+    const props = db['properties'] as Record<string, { id: string; name: string; type: string; select?: { options: Array<{ name: string }> }; status?: { options: Array<{ name: string }> } }> | undefined;
+    if (!props) return undefined;
+
+    const schema: DbSchema = { titleProp: '이름' };
+
+    for (const [name, prop] of Object.entries(props)) {
+      if (prop.type === 'title') {
+        schema.titleProp = name;
+      } else if ((prop.type === 'status' || prop.type === 'select') && !schema.statusProp) {
+        const options = prop.type === 'status'
+          ? (prop.status?.options ?? []).map((o) => o.name)
+          : (prop.select?.options ?? []).map((o) => o.name);
+        schema.statusProp = { name, valueType: prop.type as 'status' | 'select', options };
+      } else if (prop.type === 'date' && !schema.dateProp) {
+        schema.dateProp = name;
+      } else if (prop.type === 'rich_text' && !schema.assigneeProp) {
+        schema.assigneeProp = { name, valueType: 'rich_text' };
+      } else if (prop.type === 'people' && !schema.assigneeProp) {
+        schema.assigneeProp = { name, valueType: 'people' };
+      } else if (prop.type === 'select' && !schema.priorityProp) {
+        // 이미 statusProp으로 잡힌 경우 제외하고 두 번째 select는 priorityProp
+        if (schema.statusProp?.name !== name) {
+          schema.priorityProp = name;
+        }
+      }
+    }
+
+    return schema;
+  } catch (err) {
+    console.warn(`[setup] extractSchemaFromDb failed for ${databaseId}:`, err);
+    return undefined;
+  }
 }
 
 // 세션 내 자동 생성된 DB 캐시 (parentPageId → { kanban?, actionItems? })
@@ -43,7 +85,8 @@ async function createDatabase(
     throw new Error(`[setup] DB 생성 후 data_sources가 없음 (databaseId=${res.id})`);
   }
 
-  return { databaseId: res.id, dataSourceId };
+  const schema = await extractSchemaFromDb(res.id);
+  return { databaseId: res.id, dataSourceId, ...(schema ? { schema } : {}) };
 }
 
 export async function getOrCreateKanbanDb(parentPageId: string): Promise<DbSetup> {

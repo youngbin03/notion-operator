@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { executeNotionAction, type WorkspaceConfig } from '../services/notion/executor.js';
+import { loadConfig } from '../services/config.js';
 import type { MeetingEvent, SavedWorkspaceConfig } from '@notion-ai/shared';
 
 const events = new Hono();
@@ -26,10 +27,25 @@ events.post('/execute', async (c) => {
     return c.json({ ok: false, error: 'meetingNotesParentId 필수' }, 400);
   }
 
+  // 스키마: 요청에 없으면 Redis에서 보완
+  let kanbanDbSchema      = workspaceConfig.kanbanDbSchema;
+  let actionItemsDbSchema = workspaceConfig.actionItemsDbSchema;
+  if (!kanbanDbSchema || !actionItemsDbSchema) {
+    try {
+      const stored = await loadConfig('env-user');
+      if (stored) {
+        if (!kanbanDbSchema      && stored.kanbanDbSchema)      kanbanDbSchema      = stored.kanbanDbSchema;
+        if (!actionItemsDbSchema && stored.actionItemsDbSchema) actionItemsDbSchema = stored.actionItemsDbSchema;
+      }
+    } catch { /* 스키마 없어도 동작 */ }
+  }
+
   const config: WorkspaceConfig = {
     parentPageId: workspaceConfig.meetingNotesParentId,
     ...(workspaceConfig.kanbanDbId      ? { kanbanDbId:      workspaceConfig.kanbanDbId }      : {}),
+    ...(kanbanDbSchema                  ? { kanbanDbSchema }                                   : {}),
     ...(workspaceConfig.actionItemsDbId ? { actionItemsDbId: workspaceConfig.actionItemsDbId } : {}),
+    ...(actionItemsDbSchema             ? { actionItemsDbSchema }                              : {}),
     ...(workspaceConfig.teamMembers     ? { teamMembers:     workspaceConfig.teamMembers }     : {}),
   };
 

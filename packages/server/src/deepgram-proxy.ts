@@ -4,6 +4,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import type { WebSocketMessage } from '@notion-ai/shared';
 import type { SavedWorkspaceConfig } from '@notion-ai/shared';
 import { TranscriptBuffer, type BufferedSegment } from './services/transcription/buffer.js';
+import { postprocessTranscript } from './services/transcription/postprocess.js';
 import type { ClassifiedEvent } from './services/ai/classifier.js';
 import { createPageWithMarkdown } from './services/notion/pages.js';
 import { registerSession, unregisterSession, enqueue } from './services/queue/notionQueue.js';
@@ -142,12 +143,13 @@ export function createDeepgramProxy(port: number): WebSocketServer {
           status:        'pending' as const,
         };
 
+        // 이벤트를 UI에 표시 (활동 탭)
         const msg: WebSocketMessage = { type: 'meeting_event', event: meetingEvent };
         if (client.readyState === WebSocket.OPEN) {
           client.send(JSON.stringify(msg));
         }
 
-        // actionable 이벤트이고 워크스페이스 설정이 있을 때 큐에 추가
+        // ACTION_ITEM / STATUS_UPDATE → 실시간 Notion DB 추가
         if (
           workspaceConfig &&
           (event.type === MeetingEventType.ACTION_ITEM ||
@@ -156,38 +158,8 @@ export function createDeepgramProxy(port: number): WebSocketServer {
           const toolName = event.type === MeetingEventType.ACTION_ITEM
             ? 'add_action_item'
             : 'update_kanban_status';
-
-          const execConfig: import('./services/notion/executor.js').WorkspaceConfig = {
-            parentPageId:    workspaceConfig.meetingNotesParentId,
-            ...(workspaceConfig.kanbanDbId        ? { kanbanDbId:        workspaceConfig.kanbanDbId }        : {}),
-            ...(workspaceConfig.kanbanDbSchema    ? { kanbanDbSchema:    workspaceConfig.kanbanDbSchema }    : {}),
-            ...(workspaceConfig.actionItemsDbId   ? { actionItemsDbId:   workspaceConfig.actionItemsDbId }   : {}),
-            ...(workspaceConfig.actionItemsDbSchema ? { actionItemsDbSchema: workspaceConfig.actionItemsDbSchema } : {}),
-            ...(workspaceConfig.teamMembers       ? { teamMembers:       workspaceConfig.teamMembers }       : {}),
-          };
-
-          enqueueNotionAction(toolName, event.extractedData, execConfig, sessionId)
-            .then(() => {
-              // executor가 auto-create로 DB ID를 변경했으면 extension에 전파
-              let changed = false;
-              if (execConfig.kanbanDbId && execConfig.kanbanDbId !== workspaceConfig!.kanbanDbId) {
-                workspaceConfig!.kanbanDbId = execConfig.kanbanDbId;
-                changed = true;
-              }
-              if (execConfig.actionItemsDbId && execConfig.actionItemsDbId !== workspaceConfig!.actionItemsDbId) {
-                workspaceConfig!.actionItemsDbId = execConfig.actionItemsDbId;
-                changed = true;
-              }
-              if (changed && client.readyState === WebSocket.OPEN) {
-                const configUpdate: WebSocketMessage = {
-                  type: 'config_updated',
-                  config: workspaceConfig!,
-                };
-                client.send(JSON.stringify(configUpdate));
-                console.log(`[proxy] config updated → extension (session=${sessionId})`);
-              }
-            })
-            .catch((err) => console.error('[proxy] enqueueNotionAction error:', err));
+          enqueueNotionAction(toolName, event.extractedData, workspaceConfig, sessionId)
+            .catch((err) => console.error(`[proxy] enqueueNotionAction(${toolName}) error:`, err));
         }
       },
 
@@ -245,8 +217,21 @@ export function createDeepgramProxy(port: number): WebSocketServer {
       client.send(JSON.stringify(msg));
 
       if (raw.is_final) {
-        buffer.addSegment(text, speaker, timestamp);
-        console.log(`[transcript] [S${speaker}] ${text}`);
+        const cleaned = postprocessTranscript(text);
+        buffer.addSegment(cleaned, speaker, timestamp);
+        console.log(`[transcript] [S${speaker}] ${cleaned}`);
+        // 후처리된 텍스트를 클라이언트에도 전달 (위에서 원본 전달 후 교정본 추가)
+        if (cleaned !== text) {
+          const correctedMsg: WebSocketMessage = {
+            type:       'transcript',
+            is_final:   true,
+            speaker,
+            text:       cleaned,
+            timestamp,
+            confidence: alt?.confidence ?? 0,
+          };
+          client.send(JSON.stringify(correctedMsg));
+        }
       }
     });
 

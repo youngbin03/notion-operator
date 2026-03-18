@@ -1,7 +1,7 @@
 import { Worker } from 'bullmq';
 import { redisConnection, notifySession, type NotionJobData } from './notionQueue.js';
 import { appendBlocks } from '../notion/pages.js';
-import { createDataSourceItem, updateDatabaseItem } from '../notion/databases.js';
+import { createDatabaseItem, createDataSourceItem, updateDatabaseItem } from '../notion/databases.js';
 import { notionFetch } from '../notion/client.js';
 import { createView, updateView } from '../notion/mcp-client.js';
 
@@ -98,7 +98,17 @@ export function startNotionWorker(): void {
 
         case 'create-db-item': {
           const { dataSourceId, properties } = data;
-          const page = await createDataSourceItem(dataSourceId, properties);
+          let page;
+          try {
+            // database_id 우선 (원본 ID를 그대로 사용 — data_source_id 변환 없음)
+            page = await createDatabaseItem(dataSourceId, properties);
+          } catch (err) {
+            const s = String(err);
+            // property 이름 오류면 폴백해도 해결 안 됨 → 그대로 throw
+            if (s.includes('is not a property that exists')) throw err;
+            console.warn(`[worker] createDatabaseItem 실패, data_source_id 폴백: ${s}`);
+            page = await createDataSourceItem(dataSourceId, properties);
+          }
           return { pageId: page.id };
         }
 
