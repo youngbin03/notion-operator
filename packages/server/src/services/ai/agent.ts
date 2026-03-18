@@ -2,6 +2,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { executeNotionAction, type WorkspaceConfig } from '../notion/executor.js';
 import type { ActionResult } from '@notion-ai/shared';
 import type { PageSnapshot, SnapshotDb } from '../notion/page-snapshot.js';
+import { buildKnowledgeContext } from './context-builder.js';
 
 const MODEL = 'claude-sonnet-4-20250514';
 
@@ -176,7 +177,12 @@ function buildSystemPrompt(config: WorkspaceConfig): string {
   // 액션 아이템 우선순위 속성명
   const actionPriorityName = config.actionItemsDbSchema?.priorityProp ?? '우선순위';
 
-  const snapshotContext = config.snapshot ? buildSnapshotContext(config.snapshot) : '';
+  // knowledge가 있으면 풍부한 컨텍스트 우선, 없으면 snapshot 폴백
+  const snapshotContext = config.knowledge
+    ? buildKnowledgeContext(config.knowledge)
+    : config.snapshot
+      ? buildSnapshotContext(config.snapshot)
+      : '';
 
   return `너는 회의의 AI 비서다.
 전사 텍스트를 분석하여 적절한 도구를 호출하라.

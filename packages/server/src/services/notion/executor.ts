@@ -13,6 +13,7 @@ import {
   updateSnapshotItemStatus,
   addSnapshotItem,
 } from './page-snapshot.js';
+import type { ProjectKnowledge } from './knowledge-loader.js';
 import type {
   CreateMeetingNoteInput,
   UpdateKanbanStatusInput,
@@ -35,6 +36,8 @@ export interface WorkspaceConfig {
   teamMembers?:             Array<{ transcriptName: string; notionUserId?: string; notionUserName?: string }>;
   /** 세션 시작 시 취득한 페이지 스냅샷 — DB ID/스키마/기존 항목 포함 */
   snapshot?:                PageSnapshot;
+  /** 프로젝트 전체 지식 (knowledge-loader) — agent 컨텍스트 주입에 사용 */
+  knowledge?:               ProjectKnowledge;
 }
 
 // ── 퍼지 매칭 ─────────────────────────────────────────────────────
@@ -401,9 +404,9 @@ async function ensureKanbanDb(config: WorkspaceConfig): Promise<{ dbId: string; 
   if (!config.kanbanDbId && config.snapshot) {
     const kanbanDb = config.snapshot.databases.find((d) => d.role === 'kanban');
     if (kanbanDb) {
-      config.kanbanDbId         = kanbanDb.databaseId;
-      config.kanbanDataSourceId = kanbanDb.dataSourceId;
-      config.kanbanDbSchema     = kanbanDb.schema;
+      config.kanbanDbId     = kanbanDb.databaseId;
+      if (kanbanDb.dataSourceId) config.kanbanDataSourceId = kanbanDb.dataSourceId;
+      config.kanbanDbSchema = kanbanDb.schema;
       validatedDbIds.add(kanbanDb.databaseId);
       await patchConfig({
         kanbanDbId:         kanbanDb.databaseId,
@@ -440,7 +443,7 @@ async function ensureActionItemsDb(config: WorkspaceConfig): Promise<{ dbId: str
     const actionDb = config.snapshot.databases.find((d) => d.role === 'action_items');
     if (actionDb) {
       config.actionItemsDbId         = actionDb.databaseId;
-      config.actionItemsDataSourceId = actionDb.dataSourceId;
+      if (actionDb.dataSourceId) config.actionItemsDataSourceId = actionDb.dataSourceId;
       config.actionItemsDbSchema     = actionDb.schema;
       validatedDbIds.add(actionDb.databaseId);
       await patchConfig({
@@ -630,9 +633,9 @@ export async function enqueueNotionAction(
       if (!config.kanbanDbId && config.snapshot) {
         const kanbanDb = config.snapshot.databases.find((d) => d.role === 'kanban');
         if (kanbanDb) {
-          config.kanbanDbId         = kanbanDb.databaseId;
-          config.kanbanDataSourceId = kanbanDb.dataSourceId;
-          config.kanbanDbSchema     = kanbanDb.schema;
+          config.kanbanDbId     = kanbanDb.databaseId;
+          if (kanbanDb.dataSourceId) config.kanbanDataSourceId = kanbanDb.dataSourceId;
+          config.kanbanDbSchema = kanbanDb.schema;
         }
       }
       if (!config.kanbanDbId) {

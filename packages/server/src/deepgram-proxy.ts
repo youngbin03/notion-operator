@@ -12,6 +12,7 @@ import { enqueueNotionAction } from './services/notion/executor.js';
 import { MeetingEventType } from './services/ai/classifier.js';
 import { loadConfig, patchConfig } from './services/config.js';
 import { takePageSnapshot, type PageSnapshot } from './services/notion/page-snapshot.js';
+import { loadProjectKnowledge, knowledgeToSnapshot, type ProjectKnowledge } from './services/notion/knowledge-loader.js';
 
 // ── Deepgram URL ──────────────────────────────────────────────────
 
@@ -122,7 +123,8 @@ export function createDeepgramProxy(port: number): WebSocketServer {
     const pendingAudio: Buffer[] = [];
     let workspaceConfig: SavedWorkspaceConfig | null = null;
     let meetingPageId: string | null = null;
-    let pageSnapshot: PageSnapshot | null = null;
+    let pageSnapshot:   PageSnapshot    | null = null;
+    let pageKnowledge:  ProjectKnowledge | null = null;
 
     // 세션 레지스트리에 등록: worker → WS 알림 경로
     registerSession(sessionId, (msg) => {
@@ -170,6 +172,7 @@ export function createDeepgramProxy(port: number): WebSocketServer {
             ...(workspaceConfig.actionItemsDataSourceId ? { actionItemsDataSourceId: workspaceConfig.actionItemsDataSourceId } : {}),
             ...(workspaceConfig.actionItemsDbSchema     ? { actionItemsDbSchema: workspaceConfig.actionItemsDbSchema }         : {}),
             ...(pageSnapshot                            ? { snapshot: pageSnapshot }                                           : {}),
+            ...(pageKnowledge                           ? { knowledge: pageKnowledge }                                          : {}),
           };
           enqueueNotionAction(toolName, event.extractedData, execConfig, sessionId)
             .catch((err) => console.error(`[proxy] enqueueNotionAction(${toolName}) error:`, err));
@@ -329,17 +332,23 @@ export function createDeepgramProxy(port: number): WebSocketServer {
             return; // 페이지 생성 중단
           }
 
-          // ── 페이지 스냅샷 취득 (비동기, 회의록 생성과 병렬) ──────────
-          takePageSnapshot(
-            parentId,
-            workspaceConfig.kanbanDbId,
-            workspaceConfig.actionItemsDbId,
-          ).then((snap) => {
-            pageSnapshot = snap;
-            console.log(`[proxy] snapshot ready: ${snap.databases.length}개 DB (session=${sessionId})`);
-          }).catch((err) => {
-            console.warn(`[proxy] snapshot 취득 실패 (session=${sessionId}):`, err);
-          });
+          // ── 프로젝트 지식 로드 (비동기, 회의록 생성과 병렬) ──────────
+          loadProjectKnowledge(parentId)
+            .then((knowledge) => {
+              pageKnowledge = knowledge;
+              pageSnapshot  = knowledgeToSnapshot(knowledge);
+              console.log(
+                `[proxy] knowledge ready: ${knowledge.databases.length}개 DB, ` +
+                `${knowledge.teamMembers.length}명 팀원 (session=${sessionId})`,
+              );
+            })
+            .catch((err) => {
+              // knowledge 실패 시 기존 snapshot으로 폴백
+              console.warn(`[proxy] knowledge 로드 실패, snapshot 폴백 (session=${sessionId}):`, err);
+              takePageSnapshot(parentId, workspaceConfig?.kanbanDbId, workspaceConfig?.actionItemsDbId)
+                .then((snap) => { pageSnapshot = snap; })
+                .catch(console.warn);
+            });
 
           // 빈 회의록 페이지 생성
           const today = new Date().toLocaleDateString('ko-KR', {

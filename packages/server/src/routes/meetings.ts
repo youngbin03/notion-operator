@@ -5,6 +5,12 @@ import { replacePageMarkdown, createPageWithMarkdown, getPage } from '../service
 import { createView, MCP_VIEWS_ENABLED } from '../services/notion/mcp-client.js';
 import { notionQueue } from '../services/queue/notionQueue.js';
 import { takePageSnapshot, getCachedSnapshot } from '../services/notion/page-snapshot.js';
+import {
+  loadProjectKnowledge,
+  getCachedKnowledge,
+  knowledgeToSnapshot,
+} from '../services/notion/knowledge-loader.js';
+import type { ProjectKnowledge } from '../services/notion/knowledge-loader.js';
 import type { TranscriptSegment, WorkspaceConfig, ActionResult } from '@notion-ai/shared';
 import type { WorkspaceConfig as ExecutorConfig } from '../services/notion/executor.js';
 
@@ -69,7 +75,8 @@ function buildExecutorConfig(
     kanbanDataSourceId?: string;
     actionItemsDataSourceId?: string;
   },
-  snapshot?: import('../services/notion/page-snapshot.js').PageSnapshot,
+  snapshot?:  import('../services/notion/page-snapshot.js').PageSnapshot,
+  knowledge?: ProjectKnowledge,
 ): ExecutorConfig {
   const kanbanDbId      = workspaceConfig?.kanbanDbId     ?? process.env['NOTION_KANBAN_DB_ID'];
   const actionItemsDbId = workspaceConfig?.actionItemsDbId ?? process.env['NOTION_ACTION_ITEMS_DB_ID'];
@@ -95,6 +102,7 @@ function buildExecutorConfig(
     ...(resolvedActionDsId      ? { actionItemsDataSourceId: resolvedActionDsId } : {}),
     ...(resolvedActionSchema    ? { actionItemsDbSchema: resolvedActionSchema }   : {}),
     ...(snapshot                ? { snapshot }                   : {}),
+    ...(knowledge               ? { knowledge }                  : {}),
   };
 }
 
@@ -135,16 +143,24 @@ meetings.post('/process', async (c) => {
     console.warn('[executor] missing schema for route=process');
   }
 
-  // 스냅샷: 캐시 우선, 없으면 취득
-  const snapshot = getCachedSnapshot(notionPageId)
-    ?? await takePageSnapshot(
+  // knowledge: 캐시 우선, 없으면 로드 (snapshot은 knowledge에서 파생)
+  const cachedKnowledge = getCachedKnowledge(notionPageId);
+  let knowledge: ProjectKnowledge | undefined = cachedKnowledge ?? undefined;
+  let snapshot = cachedKnowledge ? knowledgeToSnapshot(cachedKnowledge) : getCachedSnapshot(notionPageId) ?? undefined;
+
+  if (!knowledge) {
+    knowledge = await loadProjectKnowledge(notionPageId)
+      .catch((err) => { console.warn('[meetings/process] knowledge 로드 실패:', err); return undefined; });
+    if (knowledge) snapshot = knowledgeToSnapshot(knowledge);
+    else snapshot ??= await takePageSnapshot(
       notionPageId,
       workspaceConfig?.kanbanDbId     ?? process.env['NOTION_KANBAN_DB_ID'],
       workspaceConfig?.actionItemsDbId ?? process.env['NOTION_ACTION_ITEMS_DB_ID'],
-    ).catch((err) => { console.warn('[meetings/process] snapshot 취득 실패:', err); return undefined; });
+    ).catch(() => undefined);
+  }
 
-  const config = buildExecutorConfig(notionPageId, undefined, workspaceConfig, extra, snapshot ?? undefined);
-  console.log(`[meetings] processing ${transcriptSegments.length} segments (schema=${schemaFlag}, snapshot=${snapshot ? 'yes' : 'no'})`);
+  const config = buildExecutorConfig(notionPageId, undefined, workspaceConfig, extra, snapshot, knowledge);
+  console.log(`[meetings] process: ${transcriptSegments.length} segments (schema=${schemaFlag}, knowledge=${knowledge ? 'yes' : 'no'})`);
 
   try {
     const result = await processTranscript(transcript, config);
@@ -249,16 +265,24 @@ meetings.post('/finalize', async (c) => {
     }
   }
 
-  // 스냅샷: 캐시 우선, 없으면 취득
-  const snapshot = getCachedSnapshot(notionPageId)
-    ?? await takePageSnapshot(
+  // knowledge: 캐시 우선, 없으면 로드
+  const cachedKnowledge = getCachedKnowledge(notionPageId);
+  let knowledge: ProjectKnowledge | undefined = cachedKnowledge ?? undefined;
+  let snapshot = cachedKnowledge ? knowledgeToSnapshot(cachedKnowledge) : getCachedSnapshot(notionPageId) ?? undefined;
+
+  if (!knowledge) {
+    knowledge = await loadProjectKnowledge(notionPageId)
+      .catch((err) => { console.warn('[meetings/finalize] knowledge 로드 실패:', err); return undefined; });
+    if (knowledge) snapshot = knowledgeToSnapshot(knowledge);
+    else snapshot ??= await takePageSnapshot(
       notionPageId,
       workspaceConfig?.kanbanDbId     ?? process.env['NOTION_KANBAN_DB_ID'],
       workspaceConfig?.actionItemsDbId ?? process.env['NOTION_ACTION_ITEMS_DB_ID'],
-    ).catch((err) => { console.warn('[meetings/finalize] snapshot 취득 실패:', err); return undefined; });
+    ).catch(() => undefined);
+  }
 
-  const config = buildExecutorConfig(notionPageId, preMeetingPageId, workspaceConfig, extra, snapshot ?? undefined);
-  console.log(`[finalize] processing ${transcriptSegments.length} segments, meetingPageId=${preMeetingPageId ?? 'none'}, schema=${schemaFlag}, snapshot=${snapshot ? 'yes' : 'no'}`);
+  const config = buildExecutorConfig(notionPageId, preMeetingPageId, workspaceConfig, extra, snapshot, knowledge);
+  console.log(`[finalize] ${transcriptSegments.length} segments, meetingPageId=${preMeetingPageId ?? 'none'}, schema=${schemaFlag}, knowledge=${knowledge ? 'yes' : 'no'}`);
 
   const allActions: ActionResult[] = [];
 
