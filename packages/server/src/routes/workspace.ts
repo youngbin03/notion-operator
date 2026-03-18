@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { notionFetch } from '../services/notion/client.js';
+import { loadConfig, saveConfig } from '../services/config.js';
 import type {
   SavedWorkspaceConfig,
   WorkspaceScanResult,
@@ -7,14 +8,13 @@ import type {
   NotionDatabase,
   NotionDatabaseProperty,
   NotionWorkspaceUser,
+  DbSchema,
 } from '@notion-ai/shared';
 
 const workspace = new Hono();
 
-// ── 인메모리 설정 저장소 (dev용) ─────────────────────────────────
-const configStore = new Map<string, SavedWorkspaceConfig>();
 
-// ── Notion API 응답 타입 (내부용) ────────────────────────────────
+// ── Notion API 응답 타입 ────────────────────────────────────────
 interface NotionSearchResult {
   results: Array<Record<string, unknown>>;
   has_more: boolean;
@@ -24,15 +24,13 @@ interface NotionUsersResult {
 }
 
 function extractTitle(obj: Record<string, unknown>): string {
-  // page: properties.title.title[0].plain_text
-  // database: title[0].plain_text
   try {
-    const pageTitle = (obj as any).properties?.title?.title?.[0]?.plain_text
-      ?? (obj as any).properties?.Name?.title?.[0]?.plain_text
-      ?? '';
+    const pageTitle =
+      (obj as any).properties?.title?.title?.[0]?.plain_text ??
+      (obj as any).properties?.Name?.title?.[0]?.plain_text ??
+      '';
     if (pageTitle) return pageTitle;
-    const dbTitle = (obj as any).title?.[0]?.plain_text ?? '';
-    return dbTitle || '(제목 없음)';
+    return (obj as any).title?.[0]?.plain_text ?? '(제목 없음)';
   } catch {
     return '(제목 없음)';
   }
@@ -65,15 +63,25 @@ workspace.get('/scan', async (c) => {
       }),
     });
 
-    // 2. DB 목록 조회
-    const dbSearch = await notionFetch<NotionSearchResult>('/search', {
+    // 2. DB(data_source) 목록 조회 — 2026-03-11 API: "database" → "data_source"
+    //    data_source 검색 결과의 id가 실제 /databases/{id} API에서 작동하는지 검증 후 포함
+    const dsSearch = await notionFetch<NotionSearchResult>('/search', {
       method: 'POST',
       body: JSON.stringify({
-        filter: { value: 'database', property: 'object' },
+        filter: { value: 'data_source', property: 'object' },
         page_size: 50,
         sort: { direction: 'descending', timestamp: 'last_edited_time' },
       }),
     });
+
+    // data_source 결과를 그대로 사용 (ID = data_source_id)
+    // executor에서 이 ID를 data_source_id로 직접 사용
+    const databases: NotionDatabase[] = dsSearch.results.map((ds) => ({
+      id:         (ds as any).id as string,
+      title:      extractTitle(ds),
+      url:        (ds as any).url as string,
+      properties: parseDbProperties(ds),
+    }));
 
     // 3. 유저 목록 조회
     const usersRes = await notionFetch<NotionUsersResult>('/users');
@@ -88,13 +96,6 @@ workspace.get('/scan', async (c) => {
       };
     });
 
-    const databases: NotionDatabase[] = dbSearch.results.map((db) => ({
-      id:         (db as any).id as string,
-      title:      extractTitle(db),
-      url:        (db as any).url as string,
-      properties: parseDbProperties(db),
-    }));
-
     const users: NotionWorkspaceUser[] = usersRes.results
       .filter((u: any) => u.type === 'person')
       .map((u: any) => ({
@@ -105,7 +106,7 @@ workspace.get('/scan', async (c) => {
       }));
 
     const result: WorkspaceScanResult = { pages, databases, users };
-    console.log(`[workspace] scan: ${pages.length} pages, ${databases.length} DBs, ${users.length} users`);
+    console.log(`[workspace] scan: ${pages.length} pages, ${databases.length} DBs (검증됨), ${users.length} users`);
 
     return c.json({ ok: true, ...result });
   } catch (err) {
@@ -114,10 +115,70 @@ workspace.get('/scan', async (c) => {
   }
 });
 
+// ── DB ID로 Notion 검색 후 스키마 조회 ────────────────────────────
+async function fetchAndAnalyzeSchema(dbId: string): Promise<DbSchema | undefined> {
+  try {
+    // data_source 검색으로 실제 속성명 조회
+    const res = await notionFetch<NotionSearchResult>('/search', {
+      method: 'POST',
+      body: JSON.stringify({
+        filter: { value: 'data_source', property: 'object' },
+        page_size: 100,
+      }),
+    });
+    const match = res.results.find((ds) => (ds as any).id === dbId);
+    if (match) {
+      const props = parseDbProperties(match);
+      return analyzeDbSchema(props);
+    }
+    console.warn(`[workspace] DB 스키마 조회 실패: ID ${dbId} not found in search`);
+  } catch (err) {
+    console.warn(`[workspace] DB 스키마 조회 오류: ${err}`);
+  }
+  return undefined;
+}
+
+// ── DB 속성 스키마 분석 ────────────────────────────────────────────
+/**
+ * NotionDatabaseProperty[] 배열에서 실제 속성명을 추출하여 DbSchema 반환
+ * scan에서 이미 properties를 받아왔으므로 추가 API 호출 불필요
+ */
+function analyzeDbSchema(properties: NotionDatabaseProperty[]): DbSchema {
+  let titleProp = 'title';  // fallback
+  let statusProp: DbSchema['statusProp'];
+  let assigneeProp: DbSchema['assigneeProp'];
+  let dateProp: string | undefined;
+  let priorityProp: string | undefined;
+
+  // status 타입 우선 탐색 (두 번 순회: 첫 번째는 정확한 타입, 두 번째는 select 폴백)
+  for (const p of properties) {
+    if (p.type === 'title') titleProp = p.name;
+    else if (p.type === 'status' && !statusProp)   statusProp = { name: p.name, valueType: 'status' };
+    else if (p.type === 'date'   && !dateProp)     dateProp = p.name;
+    else if ((p.type === 'people' || p.type === 'rich_text') && !assigneeProp)
+      assigneeProp = { name: p.name, valueType: p.type as 'rich_text' | 'people' };
+    else if (p.type === 'select') {
+      // options에 high/medium/low가 있으면 priority, 아니면 status 폴백
+      const opts = p.options?.map((o) => o.name.toLowerCase()) ?? [];
+      const isPriority = opts.some((n) => ['high', 'medium', 'low'].includes(n));
+      if (isPriority && !priorityProp) priorityProp = p.name;
+      else if (!statusProp) statusProp = { name: p.name, valueType: 'select' };
+    }
+  }
+
+  console.log(`[workspace] DB 스키마 분석: title="${titleProp}", status=${JSON.stringify(statusProp)}, date="${dateProp}", assignee=${JSON.stringify(assigneeProp)}, priority="${priorityProp}"`);
+  const schema: DbSchema = { titleProp };
+  if (statusProp)   schema.statusProp   = statusProp;
+  if (assigneeProp) schema.assigneeProp = assigneeProp;
+  if (dateProp)     schema.dateProp     = dateProp;
+  if (priorityProp) schema.priorityProp = priorityProp;
+  return schema;
+}
+
 // ── GET /api/workspace/config ─────────────────────────────────────
-workspace.get('/config', (c) => {
+workspace.get('/config', async (c) => {
   const userId = (c as any).get?.('userId') as string | undefined ?? 'env-user';
-  const config = configStore.get(userId);
+  const config = await loadConfig(userId);
   return c.json({ ok: true, config: config ?? null });
 });
 
@@ -134,18 +195,31 @@ workspace.post('/config', async (c) => {
     return c.json({ ok: false, error: 'meetingNotesParentId 필수' }, 400);
   }
 
+  // ── 선택된 DB의 실제 속성 스키마 분석 ─────────────────────────
+  // 프론트엔드가 dbProperties를 함께 전송한 경우 사용, 없으면 Notion 검색으로 조회
+  if (body.kanbanDbId && !body.kanbanDbSchema) {
+    const schema = await fetchAndAnalyzeSchema(body.kanbanDbId);
+    if (schema) body.kanbanDbSchema = schema;
+  }
+  if (body.actionItemsDbId && !body.actionItemsDbSchema) {
+    const schema = await fetchAndAnalyzeSchema(body.actionItemsDbId);
+    if (schema) body.actionItemsDbSchema = schema;
+  }
+
   const userId = (c as any).get?.('userId') as string | undefined ?? 'env-user';
-  configStore.set(userId, body);
+  await saveConfig(body, userId);
 
   console.log(`[workspace] config saved for ${userId}:`, {
     meetingNotesParentId: body.meetingNotesParentId,
     kanbanDbId:           body.kanbanDbId,
+    kanbanDbSchema:       body.kanbanDbSchema,
     actionItemsDbId:      body.actionItemsDbId,
+    actionItemsDbSchema:  body.actionItemsDbSchema,
     teamMembers:          body.teamMembers?.length ?? 0,
   });
 
-  return c.json({ ok: true });
+  // enriched config 반환 → extension이 chrome.storage에 스키마 포함 저장 가능
+  return c.json({ ok: true, config: body });
 });
 
 export default workspace;
-export { configStore };

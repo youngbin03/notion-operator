@@ -13,6 +13,8 @@ interface DatabaseCreateResponse {
 
 // 세션 내 자동 생성된 DB 캐시 (parentPageId → { kanban?, actionItems? })
 const dbCache = new Map<string, { kanban?: DbSetup; actionItems?: DbSetup }>();
+// 동시 생성 방지 락 (key → 진행 중인 Promise)
+const pendingCreation = new Map<string, Promise<DbSetup>>();
 
 function getCache(parentPageId: string) {
   if (!dbCache.has(parentPageId)) dbCache.set(parentPageId, {});
@@ -48,8 +50,11 @@ export async function getOrCreateKanbanDb(parentPageId: string): Promise<DbSetup
   const cache = getCache(parentPageId);
   if (cache.kanban) return cache.kanban;
 
+  const lockKey = `kanban:${parentPageId}`;
+  if (pendingCreation.has(lockKey)) return pendingCreation.get(lockKey)!;
+
   console.log('[setup] 칸반 DB 자동 생성 중...');
-  const setup = await createDatabase(parentPageId, '칸반보드', {
+  const promise = createDatabase(parentPageId, '칸반보드', {
     작업: { title: {} },
     상태: {
       select: {
@@ -63,19 +68,25 @@ export async function getOrCreateKanbanDb(parentPageId: string): Promise<DbSetup
     },
     담당자: { rich_text: {} },
     스프린트: { rich_text: {} },
-  });
+  }).then((setup) => {
+    cache.kanban = setup;
+    console.log(`[setup] 칸반 DB 생성됨: databaseId=${setup.databaseId}, dataSourceId=${setup.dataSourceId}`);
+    return setup;
+  }).finally(() => pendingCreation.delete(lockKey));
 
-  cache.kanban = setup;
-  console.log(`[setup] 칸반 DB 생성됨: databaseId=${setup.databaseId}, dataSourceId=${setup.dataSourceId}`);
-  return setup;
+  pendingCreation.set(lockKey, promise);
+  return promise;
 }
 
 export async function getOrCreateActionItemsDb(parentPageId: string): Promise<DbSetup> {
   const cache = getCache(parentPageId);
   if (cache.actionItems) return cache.actionItems;
 
+  const lockKey = `actionItems:${parentPageId}`;
+  if (pendingCreation.has(lockKey)) return pendingCreation.get(lockKey)!;
+
   console.log('[setup] 액션 아이템 DB 자동 생성 중...');
-  const setup = await createDatabase(parentPageId, '액션 아이템', {
+  const promise = createDatabase(parentPageId, '액션 아이템', {
     작업: { title: {} },
     담당자: { rich_text: {} },
     마감일: { date: {} },
@@ -97,9 +108,12 @@ export async function getOrCreateActionItemsDb(parentPageId: string): Promise<Db
         ],
       },
     },
-  });
+  }).then((setup) => {
+    cache.actionItems = setup;
+    console.log(`[setup] 액션 아이템 DB 생성됨: databaseId=${setup.databaseId}, dataSourceId=${setup.dataSourceId}`);
+    return setup;
+  }).finally(() => pendingCreation.delete(lockKey));
 
-  cache.actionItems = setup;
-  console.log(`[setup] 액션 아이템 DB 생성됨: databaseId=${setup.databaseId}, dataSourceId=${setup.dataSourceId}`);
-  return setup;
+  pendingCreation.set(lockKey, promise);
+  return promise;
 }

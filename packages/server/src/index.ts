@@ -7,6 +7,7 @@ import auth from './routes/auth.js';
 import workspace from './routes/workspace.js';
 import events from './routes/events.js';
 import { authMiddleware } from './middleware/auth.js';
+import { startNotionWorker } from './services/queue/worker.js';
 
 const app = new Hono();
 
@@ -36,6 +37,7 @@ const port = Number(process.env['PORT'] ?? 3000);
 const wsPort = Number(process.env['WS_PORT'] ?? 3001);
 
 createDeepgramProxy(wsPort);
+startNotionWorker();
 
 // Node.js에서 Hono 실행 (@hono/node-server 어댑터 사용)
 serve({ fetch: app.fetch, port });

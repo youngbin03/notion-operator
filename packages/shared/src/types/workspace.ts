@@ -45,13 +45,31 @@ export interface TeamMemberMapping {
   notionUserName?: string;
 }
 
+/** DB의 실제 속성명 매핑 (Notion API가 반환한 정확한 이름) */
+export interface DbSchema {
+  /** title 타입 속성 이름 (항상 존재) */
+  titleProp: string;
+  /** 상태/진행 상태 속성 */
+  statusProp?: { name: string; valueType: 'status' | 'select' };
+  /** 담당자 속성 (rich_text 또는 people) */
+  assigneeProp?: { name: string; valueType: 'rich_text' | 'people' };
+  /** 날짜 속성 */
+  dateProp?: string;
+  /** 우선순위 select 속성 */
+  priorityProp?: string;
+}
+
 export interface SavedWorkspaceConfig {
   /** 회의록 저장 상위 페이지 ID */
   meetingNotesParentId: string;
   /** 스프린트 보드 DB ID (선택) */
   kanbanDbId?: string;
+  /** 스프린트 보드 DB 실제 속성 스키마 */
+  kanbanDbSchema?: DbSchema;
   /** 액션 아이템 DB ID (선택) */
   actionItemsDbId?: string;
+  /** 액션 아이템 DB 실제 속성 스키마 */
+  actionItemsDbSchema?: DbSchema;
   /** 팀원 매핑 */
   teamMembers?: TeamMemberMapping[];
 }

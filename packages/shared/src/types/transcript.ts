@@ -36,17 +36,44 @@ export type WsMeetingEventMessage = {
   event: MeetingEvent;
 };
 
+/** 큐 작업 완료/실패 시 서버 → 클라이언트 알림 */
+export type WsNotionUpdateMessage = {
+  type:   'notion_update';
+  status: 'ok' | 'error';
+  action: string;
+  detail: string;
+};
+
+/** 회의 시작 시 페이지 생성 완료 알림 */
+export type WsMeetingPageCreatedMessage = {
+  type:    'meeting_page_created';
+  pageId:  string;
+  pageUrl: string;
+};
+
+/** 서버에서 auto-create로 DB ID가 변경된 경우 extension에 전파 */
+import type { SavedWorkspaceConfig } from './workspace.js';
+export type WsConfigUpdatedMessage = {
+  type:   'config_updated';
+  config: SavedWorkspaceConfig;
+};
+
 export type WebSocketMessage =
   | WsTranscriptMessage
   | WsStatusMessage
   | WsErrorMessage
-  | WsMeetingEventMessage;
+  | WsMeetingEventMessage
+  | WsNotionUpdateMessage
+  | WsMeetingPageCreatedMessage
+  | WsConfigUpdatedMessage;
 
 // ── 회의 처리 API ────────────────────────────────────────────────
 
 export interface WorkspaceConfig {
   kanbanDbId?: string;
+  kanbanDbSchema?: import('./workspace.js').DbSchema;
   actionItemsDbId?: string;
+  actionItemsDbSchema?: import('./workspace.js').DbSchema;
   teamMembers?: string[];
 }
 

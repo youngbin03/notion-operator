@@ -184,8 +184,10 @@ export default function Settings({ onBack }: { onBack: () => void }) {
     setSaving(true);
     setSaved(false);
     try {
-      await apiFetch('/api/workspace/config', { method: 'POST', body: JSON.stringify(config) });
-      await chrome.storage.local.set({ workspaceConfig: config });
+      const res = await apiFetch('/api/workspace/config', { method: 'POST', body: JSON.stringify(config) });
+      const data = await res.json() as { ok: boolean; config?: SavedWorkspaceConfig };
+      const enriched = data.config ?? config;
+      await chrome.storage.local.set({ workspaceConfig: enriched });
       setSaved(true);
       setTimeout(() => setSaved(false), 2000);
     } catch (err) {

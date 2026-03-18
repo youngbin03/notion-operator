@@ -2,54 +2,77 @@ import { classifyTranscript, type ClassifiedEvent } from '../ai/classifier.js';
 
 // ── 상수 ─────────────────────────────────────────────────────────
 
-const CONTEXT_WINDOW_MS   = 30_000;  // 30초 컨텍스트 윈도우
-const CLASSIFIER_INTERVAL = 5_000;  // 5초마다 분류
+const CONTEXT_WINDOW_MS     = 30_000;   // 분류용 슬라이딩 윈도우 30초
+const CLASSIFIER_INTERVAL   = 5_000;   // 5초마다 분류
+const UPDATER_INTERVAL      = 120_000; // 2분마다 회의록 업데이트
 
 // ── 내부 타입 ─────────────────────────────────────────────────────
 
-interface BufferedSegment {
+export interface BufferedSegment {
   text:      string;
   speaker:   number;
   timestamp: number;
 }
 
 // ── TranscriptBuffer ──────────────────────────────────────────────
-//
-// 실시간으로 final transcript 세그먼트를 쌓고 5초마다 분류한다.
-// 분류된 이벤트는 onClassifiedEvent 콜백으로 전달된다.
-// 사용자 확인 후 Notion 실행은 REST API(/api/events/execute)가 담당한다.
 
 export class TranscriptBuffer {
-  private segments:          BufferedSegment[] = [];
+  private segments:            BufferedSegment[] = [];
+  private allSegments:         BufferedSegment[] = []; // 세션 전체 누적 (업데이트용)
   private lastClassifiedText = '';
-  private classifierTimer:   ReturnType<typeof setInterval> | null = null;
+  private lastUpdateIndex    = 0;               // 마지막 업데이트 시 allSegments 길이
+
+  private classifierTimer: ReturnType<typeof setInterval> | null = null;
+  private updaterTimer:    ReturnType<typeof setInterval> | null = null;
 
   constructor(
-    private readonly onClassifiedEvent: (event: ClassifiedEvent) => void,
+    private readonly onClassifiedEvent:  (event: ClassifiedEvent) => void,
+    private readonly onPeriodicUpdate?:  (segments: BufferedSegment[]) => void,
   ) {
+    // 5초마다 분류
     this.classifierTimer = setInterval(
       () => { this.runClassifier().catch(console.error); },
       CLASSIFIER_INTERVAL,
     );
+
+    // 2분마다 회의록 업데이트 (콜백이 있을 때만)
+    if (this.onPeriodicUpdate) {
+      this.updaterTimer = setInterval(
+        () => { this.runPeriodicUpdate(); },
+        UPDATER_INTERVAL,
+      );
+    }
   }
 
   // ── 세그먼트 추가 (final transcript only) ──────────────────────
 
   addSegment(text: string, speaker: number, timestamp: number): void {
-    this.segments.push({ text, speaker, timestamp });
+    const seg: BufferedSegment = { text, speaker, timestamp };
 
-    // 윈도우 밖 세그먼트 제거
+    // 분류용: 슬라이딩 윈도우
+    this.segments.push(seg);
     const cutoff = timestamp - CONTEXT_WINDOW_MS;
     this.segments = this.segments.filter((s) => s.timestamp >= cutoff);
+
+    // 업데이트용: 세션 전체 누적
+    this.allSegments.push(seg);
   }
 
-  // ── 현재 컨텍스트 텍스트 ─────────────────────────────────────────
+  // ── 최근 세그먼트 반환 (마지막 업데이트 이후) ────────────────────
+
+  getSegmentsSinceLastUpdate(): BufferedSegment[] {
+    return this.allSegments.slice(this.lastUpdateIndex);
+  }
+
+  markUpdated(): void {
+    this.lastUpdateIndex = this.allSegments.length;
+  }
+
+  // ── 분류 실행 ────────────────────────────────────────────────────
 
   private getContextText(): string {
     return this.segments.map((s) => `[S${s.speaker}] ${s.text}`).join(' ');
   }
-
-  // ── 분류 실행 ────────────────────────────────────────────────────
 
   private async runClassifier(): Promise<void> {
     const text = this.getContextText();
@@ -63,19 +86,34 @@ export class TranscriptBuffer {
     }
   }
 
+  // ── 주기적 업데이트 실행 ─────────────────────────────────────────
+
+  private runPeriodicUpdate(): void {
+    const newSegments = this.getSegmentsSinceLastUpdate();
+    if (newSegments.length === 0) return;
+
+    this.markUpdated();
+    this.onPeriodicUpdate!(newSegments);
+  }
+
   // ── 세션 종료 시 즉시 분류 ────────────────────────────────────────
 
   async flush(): Promise<void> {
     await this.runClassifier();
+    // 남은 세그먼트도 업데이트
+    const remaining = this.getSegmentsSinceLastUpdate();
+    if (remaining.length > 0 && this.onPeriodicUpdate) {
+      this.markUpdated();
+      this.onPeriodicUpdate(remaining);
+    }
   }
 
   // ── 정리 ─────────────────────────────────────────────────────────
 
   destroy(): void {
-    if (this.classifierTimer) {
-      clearInterval(this.classifierTimer);
-      this.classifierTimer = null;
-    }
-    this.segments = [];
+    if (this.classifierTimer) { clearInterval(this.classifierTimer); this.classifierTimer = null; }
+    if (this.updaterTimer)    { clearInterval(this.updaterTimer);    this.updaterTimer    = null; }
+    this.segments    = [];
+    this.allSegments = [];
   }
 }

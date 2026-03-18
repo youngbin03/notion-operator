@@ -6,6 +6,30 @@ import { NotionConnect } from './components/NotionConnect';
 import { EventCard } from './components/EventCard';
 import Settings from './pages/Settings';
 
+// ── Notion 업데이트 인디케이터 ────────────────────────────────────
+interface NotionUpdateState {
+  status: 'ok' | 'error';
+  detail: string;
+  ts:     number;
+}
+
+function NotionUpdateBadge({ update }: { update: NotionUpdateState }) {
+  return (
+    <div className={[
+      'flex items-center gap-1.5 px-2.5 py-1.5 rounded-md text-[12px] transition-all',
+      update.status === 'ok'
+        ? 'bg-[#f0faf4] dark:bg-[#1a2d24] text-[#448361]'
+        : 'bg-[#fbe4e4] dark:bg-[#3d2121] text-[#eb5757]',
+    ].join(' ')}>
+      {update.status === 'ok'
+        ? <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M2 6l3 3 5-5" stroke="currentColor" strokeWidth="1.5"/></svg>
+        : <svg width="12" height="12" viewBox="0 0 12 12" fill="none"><path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" strokeWidth="1.2"/></svg>
+      }
+      <span>{update.detail}</span>
+    </div>
+  );
+}
+
 const SERVER_URL = 'http://localhost:3000';
 
 // ── 시간 포맷 ───────────────────────────────────────────────────
@@ -148,13 +172,16 @@ export default function App() {
     addEvent, confirmEvent, dismissEvent, setEventStatus, setAutoMode, autoMode, clearEvents,
   } = useEventStore();
 
-  const [page,       setPage]       = useState<'main' | 'settings'>('main');
-  const [error,      setError]      = useState<string | null>(null);
-  const [saving,     setSaving]     = useState(false);
-  const [saveResult, setSaveResult] = useState<{
+  const [page,           setPage]           = useState<'main' | 'settings'>('main');
+  const [error,          setError]          = useState<string | null>(null);
+  const [saving,         setSaving]         = useState(false);
+  const [saveResult,     setSaveResult]     = useState<{
     pageUrl?: string; actions: ActionResult[]; summary: string;
   } | null>(null);
-  const [eventsOpen, setEventsOpen] = useState(true);
+  const [eventsOpen,     setEventsOpen]     = useState(true);
+  const [notionUpdate,   setNotionUpdate]   = useState<NotionUpdateState | null>(null);
+  const [meetingPageUrl, setMeetingPageUrl] = useState<string | null>(null);
+  const notionUpdateTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const tickRef   = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -173,10 +200,11 @@ export default function App() {
   // 메시지 수신 (background 릴레이)
   useEffect(() => {
     const handler = (msg: {
-      type: string; pageId?: string;
+      type: string; pageId?: string; pageUrl?: string;
       isFinal?: boolean; speaker?: number; text?: string;
       timestamp?: number; confidence?: number; error?: string;
       event?: MeetingEvent;
+      status?: 'ok' | 'error'; action?: string; detail?: string;
     }) => {
       if (msg.type === 'NOTION_PAGE_ID' && msg.pageId) {
         setNotionPageId(msg.pageId);
@@ -197,6 +225,12 @@ export default function App() {
         setError(msg.error ?? '녹음 오류 발생');
         stopTick();
         setRecording(false);
+      } else if (msg.type === 'NOTION_UPDATE' && msg.status) {
+        if (notionUpdateTimer.current) clearTimeout(notionUpdateTimer.current);
+        setNotionUpdate({ status: msg.status, detail: msg.detail ?? '', ts: Date.now() });
+        notionUpdateTimer.current = setTimeout(() => setNotionUpdate(null), 3000);
+      } else if (msg.type === 'MEETING_PAGE_CREATED' && msg.pageUrl) {
+        setMeetingPageUrl(msg.pageUrl);
       }
     };
     chrome.runtime.onMessage.addListener(handler);
@@ -273,11 +307,15 @@ export default function App() {
     clearSegments();
     clearEvents();
     setElapsed(0);
+    setMeetingPageUrl(null);
+    setNotionUpdate(null);
 
     const tabId = await getTabId();
     if (!tabId) { setError('활성 탭을 찾을 수 없습니다.'); return; }
 
-    const res = await chrome.runtime.sendMessage({ type: 'START_RECORDING', tabId })
+    const { workspaceConfig } = await chrome.storage.local.get('workspaceConfig') as { workspaceConfig?: unknown };
+
+    const res = await chrome.runtime.sendMessage({ type: 'START_RECORDING', tabId, workspaceConfig })
       .catch((e: Error) => ({ ok: false, error: String(e) })) as { ok: boolean; error?: string };
 
     if (!res.ok) { setError(res.error ?? '녹음을 시작할 수 없습니다.'); return; }
@@ -286,7 +324,7 @@ export default function App() {
     tickRef.current = setInterval(() => {
       setElapsed(useTranscriptStore.getState().elapsed + 1);
     }, 1000);
-  }, [clearSegments, clearEvents, setElapsed, setRecording]);
+  }, [clearSegments, clearEvents, setElapsed, setRecording, setMeetingPageUrl, setNotionUpdate]);
 
   // ── 회의 종료 & 노션에 저장 ─────────────────────────────────────
   const handleSave = async () => {
@@ -422,6 +460,31 @@ export default function App() {
               <path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" strokeWidth="1.2"/>
             </svg>
           </button>
+        </div>
+      )}
+
+      {/* ── Notion 업데이트 인디케이터 ────────────────────────────── */}
+      {notionUpdate && (
+        <div className="mx-4 mt-2 shrink-0">
+          <NotionUpdateBadge update={notionUpdate} />
+        </div>
+      )}
+
+      {/* ── 실시간 회의록 링크 ────────────────────────────────────── */}
+      {meetingPageUrl && isRecording && (
+        <div className="mx-4 mt-2 shrink-0">
+          <a href={meetingPageUrl} target="_blank" rel="noreferrer"
+             className="flex items-center gap-2 px-2.5 py-1.5 rounded-md text-[12px]
+                        bg-[#f0faf4] dark:bg-[#1a2d24] text-[#448361]
+                        hover:bg-[#e6f5ec] dark:hover:bg-[#1e3828] transition-colors">
+            <svg width="11" height="11" viewBox="0 0 11 11" fill="none" className="shrink-0">
+              <circle cx="5.5" cy="5.5" r="2" fill="currentColor" className="animate-pulse"/>
+            </svg>
+            <span>회의록 실시간 업데이트 중</span>
+            <svg width="10" height="10" viewBox="0 0 10 10" fill="none" className="shrink-0 opacity-60 ml-auto">
+              <path d="M3 2h5v5M8 2L2 8" stroke="currentColor" strokeWidth="1.2"/>
+            </svg>
+          </a>
         </div>
       )}
 

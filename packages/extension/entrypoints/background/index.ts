@@ -33,7 +33,8 @@ function setupRecorderInTab() {
   let pcmBuffer: Int16Array[] = [];
   let captureCleanup: (() => void) | null = null;
 
-  async function startRecording(): Promise<void> {
+  async function startRecording(workspaceConfig?: unknown): Promise<void> {
+    (globalThis as { __wsWorkspaceConfig?: unknown }).__wsWorkspaceConfig = workspaceConfig ?? null;
     if (mediaStream) return;
     mediaStream = await navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
@@ -80,6 +81,14 @@ function setupRecorderInTab() {
         pcmBuffer = [];
         ws.send(out.buffer);
       }, FLUSH_MS);
+
+      // 워크스페이스 설정을 서버에 전달 (회의록 페이지 생성 트리거)
+      if ((globalThis as { __wsWorkspaceConfig?: unknown }).__wsWorkspaceConfig) {
+        ws.send(JSON.stringify({
+          type:   'workspace_config',
+          config: (globalThis as { __wsWorkspaceConfig?: unknown }).__wsWorkspaceConfig,
+        }));
+      }
     };
     ws.onmessage = (e: MessageEvent) => {
       if (typeof e.data !== 'string') return;
@@ -87,7 +96,9 @@ function setupRecorderInTab() {
         const msg = JSON.parse(e.data) as {
           type: string; is_final?: boolean; speaker?: number;
           text?: string; timestamp?: number; confidence?: number;
-          event?: unknown;
+          event?: unknown; config?: unknown;
+          status?: string; action?: string; detail?: string;
+          pageId?: string; pageUrl?: string;
         };
         if (msg.type === 'transcript' && msg.text) {
           chrome.runtime.sendMessage({
@@ -102,6 +113,26 @@ function setupRecorderInTab() {
           chrome.runtime.sendMessage({
             type: 'MEETING_EVENT',
             event: msg.event,
+          }).catch(() => {});
+        } else if (msg.type === 'notion_update') {
+          chrome.runtime.sendMessage({
+            type:   'NOTION_UPDATE',
+            status: msg.status,
+            action: msg.action,
+            detail: msg.detail,
+          }).catch(() => {});
+        } else if (msg.type === 'meeting_page_created') {
+          chrome.runtime.sendMessage({
+            type:    'MEETING_PAGE_CREATED',
+            pageId:  msg.pageId,
+            pageUrl: msg.pageUrl,
+          }).catch(() => {});
+        } else if (msg.type === 'config_updated' && msg.config) {
+          // 서버에서 auto-create된 DB ID를 chrome.storage에 저장
+          chrome.storage.local.set({ workspaceConfig: msg.config }).catch(() => {});
+          chrome.runtime.sendMessage({
+            type:   'CONFIG_UPDATED',
+            config: msg.config,
           }).catch(() => {});
         }
       } catch { /**/ }
@@ -127,12 +158,12 @@ function setupRecorderInTab() {
   }
 
   chrome.runtime.onMessage.addListener((
-    msg: { type: string },
+    msg: { type: string; workspaceConfig?: unknown },
     _s: chrome.runtime.MessageSender,
     reply: (r: { ok: boolean; error?: string }) => void,
   ) => {
     if (msg.type === 'START_RECORDING') {
-      startRecording()
+      startRecording(msg.workspaceConfig)
         .then(() => reply({ ok: true }))
         .catch((e: Error) => {
           let error = `[${e.name}] ${e.message}`;
@@ -164,7 +195,10 @@ export default defineBackground(() => {
           if (!tabId) { sendResponse({ ok: false, error: '탭 ID 없음' }); return; }
           try {
             await chrome.scripting.executeScript({ target: { tabId }, world: 'ISOLATED', func: setupRecorderInTab });
-            const res = await chrome.tabs.sendMessage(tabId, { type: 'START_RECORDING' });
+            const res = await chrome.tabs.sendMessage(tabId, {
+              type: 'START_RECORDING',
+              workspaceConfig: message.workspaceConfig,
+            });
             sendResponse(res);
           } catch (e) { sendResponse({ ok: false, error: String(e) }); }
           break;
@@ -188,8 +222,29 @@ export default defineBackground(() => {
           break;
 
         case 'MEETING_EVENT':
-          // 주입 스크립트 → background → sidepanel 릴레이
           chrome.runtime.sendMessage({ type: 'MEETING_EVENT', event: message.event }).catch(() => {});
+          sendResponse({ ok: true });
+          break;
+
+        case 'NOTION_UPDATE':
+          chrome.runtime.sendMessage({
+            type: 'NOTION_UPDATE', status: message.status, action: message.action, detail: message.detail,
+          }).catch(() => {});
+          sendResponse({ ok: true });
+          break;
+
+        case 'MEETING_PAGE_CREATED':
+          chrome.runtime.sendMessage({
+            type: 'MEETING_PAGE_CREATED', pageId: message.pageId, pageUrl: message.pageUrl,
+          }).catch(() => {});
+          sendResponse({ ok: true });
+          break;
+
+        case 'CONFIG_UPDATED':
+          // 서버에서 auto-create된 DB ID → chrome.storage 업데이트
+          if (message.config) {
+            chrome.storage.local.set({ workspaceConfig: message.config }).catch(() => {});
+          }
           sendResponse({ ok: true });
           break;
 

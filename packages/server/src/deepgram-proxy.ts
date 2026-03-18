@@ -1,8 +1,17 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import { randomUUID } from 'crypto';
+import Anthropic from '@anthropic-ai/sdk';
 import type { WebSocketMessage } from '@notion-ai/shared';
-import { TranscriptBuffer } from './services/transcription/buffer.js';
+import type { SavedWorkspaceConfig } from '@notion-ai/shared';
+import { TranscriptBuffer, type BufferedSegment } from './services/transcription/buffer.js';
 import type { ClassifiedEvent } from './services/ai/classifier.js';
+import { createPageWithMarkdown } from './services/notion/pages.js';
+import { registerSession, unregisterSession, enqueue } from './services/queue/notionQueue.js';
+import { enqueueNotionAction } from './services/notion/executor.js';
+import { MeetingEventType } from './services/ai/classifier.js';
+import { loadConfig } from './services/config.js';
+
+// ── Deepgram URL ──────────────────────────────────────────────────
 
 const DEEPGRAM_URL =
   'wss://api.deepgram.com/v1/listen?' +
@@ -16,9 +25,9 @@ const DEEPGRAM_URL =
     channels:        '1',
     interim_results: 'true',
     endpointing:     '300',
+    numerals:        'true',   // 숫자/날짜를 아라비아 숫자로 변환 (이월 십팔일 → 2월 18일)
   }).toString();
 
-// Deepgram Results 응답 타입
 interface DeepgramResult {
   type: string;
   is_final?: boolean;
@@ -33,38 +42,174 @@ interface DeepgramResult {
   };
 }
 
+// ── 회의록 초기 템플릿 ────────────────────────────────────────────
+
+function buildMeetingTemplate(title: string): string {
+  const date = new Date().toLocaleDateString('ko-KR', {
+    year: 'numeric', month: 'long', day: 'numeric', weekday: 'long',
+  });
+  return [
+    `**날짜:** ${date}`,
+    `**상태:** 🔴 진행 중`,
+    '',
+    '---',
+    '',
+    '## 📋 요약',
+    '',
+    '_회의가 진행 중입니다…_',
+    '',
+    '## ✅ 액션 아이템',
+    '',
+    '_아직 감지된 항목이 없습니다_',
+    '',
+    '## 🔄 진행상황 업데이트',
+    '',
+    '_업데이트 대기 중…_',
+  ].join('\n');
+}
+
+// ── 2분 주기 회의록 업데이트 생성 (Claude Haiku) ─────────────────
+
+async function generateMeetingUpdate(segments: BufferedSegment[]): Promise<string | null> {
+  if (segments.length === 0) return null;
+
+  const apiKey = process.env['ANTHROPIC_API_KEY'];
+  if (!apiKey) return null;
+
+  const transcript = segments
+    .map((s) => `[화자${s.speaker + 1}] ${s.text}`)
+    .join('\n');
+
+  try {
+    const client = new Anthropic({ apiKey });
+    const resp = await client.messages.create({
+      model:      'claude-haiku-4-5-20251001',
+      max_tokens: 500,
+      system:     '당신은 회의 전사 내용을 한국어로 요약하는 어시스턴트입니다. 간결하고 명확하게 작성하세요.',
+      messages:   [{
+        role:    'user',
+        content: `다음 회의 전사 내용을 2-4줄로 요약하세요. 핵심 논의사항, 결정사항, 액션아이템을 중심으로 요약하세요.\n\n${transcript}`,
+      }],
+    });
+
+    const text = resp.content
+      .filter((b): b is Anthropic.TextBlock => b.type === 'text')
+      .map((b) => b.text)
+      .join('');
+
+    return text || null;
+  } catch (err) {
+    console.error('[proxy] generateMeetingUpdate error:', err);
+    return null;
+  }
+}
+
+// ── Deepgram 프록시 생성 ──────────────────────────────────────────
+
 export function createDeepgramProxy(port: number): WebSocketServer {
   const apiKey = process.env['DEEPGRAM_API_KEY'];
-  if (!apiKey) {
-    throw new Error('DEEPGRAM_API_KEY is required');
-  }
+  if (!apiKey) throw new Error('DEEPGRAM_API_KEY is required');
 
   const wss = new WebSocketServer({ port });
 
   wss.on('connection', (client) => {
-    console.log('[proxy] client connected');
+    const sessionId = randomUUID();
+    console.log(`[proxy] client connected (session=${sessionId})`);
 
     let dgReady = false;
     const pendingAudio: Buffer[] = [];
+    let workspaceConfig: SavedWorkspaceConfig | null = null;
+    let meetingPageId: string | null = null;
 
-    // ── 세션별 TranscriptBuffer ──────────────────────────────────
-    const buffer = new TranscriptBuffer((event: ClassifiedEvent) => {
-      const meetingEvent = {
-        id:            randomUUID(),
-        type:          event.type,
-        confidence:    event.confidence,
-        extractedData: event.extractedData,
-        rawText:       event.rawText,
-        timestamp:     event.timestamp,
-        status:        'pending' as const,
-      };
-
-      const msg: WebSocketMessage = { type: 'meeting_event', event: meetingEvent };
+    // 세션 레지스트리에 등록: worker → WS 알림 경로
+    registerSession(sessionId, (msg) => {
       if (client.readyState === WebSocket.OPEN) {
         client.send(JSON.stringify(msg));
       }
     });
 
+    // ── TranscriptBuffer 초기화 ─────────────────────────────────
+    const buffer = new TranscriptBuffer(
+      // ① 분류 이벤트 → 클라이언트 전달 + 큐 enqueue (actionable 이벤트)
+      (event: ClassifiedEvent) => {
+        const meetingEvent = {
+          id:            randomUUID(),
+          type:          event.type,
+          confidence:    event.confidence,
+          extractedData: event.extractedData,
+          rawText:       event.rawText,
+          timestamp:     event.timestamp,
+          status:        'pending' as const,
+        };
+
+        const msg: WebSocketMessage = { type: 'meeting_event', event: meetingEvent };
+        if (client.readyState === WebSocket.OPEN) {
+          client.send(JSON.stringify(msg));
+        }
+
+        // actionable 이벤트이고 워크스페이스 설정이 있을 때 큐에 추가
+        if (
+          workspaceConfig &&
+          (event.type === MeetingEventType.ACTION_ITEM ||
+           event.type === MeetingEventType.STATUS_UPDATE)
+        ) {
+          const toolName = event.type === MeetingEventType.ACTION_ITEM
+            ? 'add_action_item'
+            : 'update_kanban_status';
+
+          const execConfig: import('./services/notion/executor.js').WorkspaceConfig = {
+            parentPageId:    workspaceConfig.meetingNotesParentId,
+            ...(workspaceConfig.kanbanDbId        ? { kanbanDbId:        workspaceConfig.kanbanDbId }        : {}),
+            ...(workspaceConfig.kanbanDbSchema    ? { kanbanDbSchema:    workspaceConfig.kanbanDbSchema }    : {}),
+            ...(workspaceConfig.actionItemsDbId   ? { actionItemsDbId:   workspaceConfig.actionItemsDbId }   : {}),
+            ...(workspaceConfig.actionItemsDbSchema ? { actionItemsDbSchema: workspaceConfig.actionItemsDbSchema } : {}),
+            ...(workspaceConfig.teamMembers       ? { teamMembers:       workspaceConfig.teamMembers }       : {}),
+          };
+
+          enqueueNotionAction(toolName, event.extractedData, execConfig, sessionId)
+            .then(() => {
+              // executor가 auto-create로 DB ID를 변경했으면 extension에 전파
+              let changed = false;
+              if (execConfig.kanbanDbId && execConfig.kanbanDbId !== workspaceConfig!.kanbanDbId) {
+                workspaceConfig!.kanbanDbId = execConfig.kanbanDbId;
+                changed = true;
+              }
+              if (execConfig.actionItemsDbId && execConfig.actionItemsDbId !== workspaceConfig!.actionItemsDbId) {
+                workspaceConfig!.actionItemsDbId = execConfig.actionItemsDbId;
+                changed = true;
+              }
+              if (changed && client.readyState === WebSocket.OPEN) {
+                const configUpdate: WebSocketMessage = {
+                  type: 'config_updated',
+                  config: workspaceConfig!,
+                };
+                client.send(JSON.stringify(configUpdate));
+                console.log(`[proxy] config updated → extension (session=${sessionId})`);
+              }
+            })
+            .catch((err) => console.error('[proxy] enqueueNotionAction error:', err));
+        }
+      },
+
+      // ② 2분 주기 업데이트 → 회의록 페이지 갱신
+      async (segments: BufferedSegment[]) => {
+        if (!meetingPageId) return;
+
+        const summary = await generateMeetingUpdate(segments);
+        if (!summary) return;
+
+        await enqueue({
+          type:      'update-page',
+          sessionId,
+          pageId:    meetingPageId,
+          markdown:  summary,
+          section:   '📋 업데이트',
+        });
+        console.log(`[proxy] queued meeting update (session=${sessionId})`);
+      },
+    );
+
+    // ── Deepgram WebSocket ───────────────────────────────────────
     const dg = new WebSocket(DEEPGRAM_URL, {
       headers: { Authorization: `Token ${apiKey}` },
     });
@@ -99,7 +244,6 @@ export function createDeepgramProxy(port: number): WebSocketServer {
       };
       client.send(JSON.stringify(msg));
 
-      // final transcript만 버퍼에 추가 (분류 대상)
       if (raw.is_final) {
         buffer.addSegment(text, speaker, timestamp);
         console.log(`[transcript] [S${speaker}] ${text}`);
@@ -117,28 +261,85 @@ export function createDeepgramProxy(port: number): WebSocketServer {
       if (client.readyState === WebSocket.OPEN) client.close();
     });
 
-    client.on('message', (data, isBinary) => {
-      if (!isBinary) {
-        // 텍스트 프레임 — 제어 메시지 (현재 무시, 필요 시 확장)
+    // ── 클라이언트 메시지 처리 ───────────────────────────────────
+    client.on('message', async (data, isBinary) => {
+      if (isBinary) {
+        // 바이너리: PCM 오디오 → Deepgram
+        const buf = data instanceof Buffer ? data : Buffer.from(data as ArrayBuffer);
+        if (dgReady && dg.readyState === WebSocket.OPEN) {
+          dg.send(buf);
+        } else {
+          if (pendingAudio.reduce((s, b) => s + b.length, 0) < 320_000) {
+            pendingAudio.push(buf);
+          }
+        }
         return;
       }
 
-      // 바이너리 프레임 — PCM 오디오
-      const buf = data instanceof Buffer ? data : Buffer.from(data as ArrayBuffer);
-      if (dgReady && dg.readyState === WebSocket.OPEN) {
-        dg.send(buf);
-      } else {
-        // DG 연결 전 오디오 보관 (최대 10초분 ≈ 320KB)
-        if (pendingAudio.reduce((s, b) => s + b.length, 0) < 320_000) {
-          pendingAudio.push(buf);
+      // 텍스트: 제어 메시지
+      try {
+        const msg = JSON.parse(data.toString()) as {
+          type: string;
+          config?: SavedWorkspaceConfig;
+        };
+
+        if (msg.type === 'workspace_config' && msg.config) {
+          workspaceConfig = msg.config;
+
+          // ── Redis에서 DB 스키마 보완 (extension의 chrome.storage에는 스키마가 없을 수 있음)
+          try {
+            const stored = await loadConfig('env-user');
+            if (stored) {
+              if (stored.kanbanDbSchema    && !workspaceConfig.kanbanDbSchema)
+                workspaceConfig.kanbanDbSchema    = stored.kanbanDbSchema;
+              if (stored.actionItemsDbSchema && !workspaceConfig.actionItemsDbSchema)
+                workspaceConfig.actionItemsDbSchema = stored.actionItemsDbSchema;
+            }
+          } catch { /* 스키마 없어도 동작 가능 */ }
+
+          console.log(`[proxy] workspace_config received (session=${sessionId}):`, {
+            parentPageId:          workspaceConfig.meetingNotesParentId,
+            kanbanDbId:            workspaceConfig.kanbanDbId,
+            kanbanDbSchema:        workspaceConfig.kanbanDbSchema,
+            actionItemsDbId:       workspaceConfig.actionItemsDbId,
+            actionItemsDbSchema:   workspaceConfig.actionItemsDbSchema,
+          });
+
+          // 빈 회의록 페이지 생성
+          const today = new Date().toLocaleDateString('ko-KR', {
+            year: 'numeric', month: '2-digit', day: '2-digit',
+          }).replace(/\./g, '-').replace(/\s/g, '').replace(/-$/, '');
+          const title = `${today} 회의록`;
+
+          createPageWithMarkdown(
+            workspaceConfig.meetingNotesParentId,
+            title,
+            buildMeetingTemplate(title),
+          ).then((page) => {
+            meetingPageId = page.id;
+            console.log(`[proxy] meeting page created: ${page.url} (session=${sessionId})`);
+
+            const reply: WebSocketMessage = {
+              type:    'meeting_page_created',
+              pageId:  page.id,
+              pageUrl: page.url,
+            };
+            if (client.readyState === WebSocket.OPEN) {
+              client.send(JSON.stringify(reply));
+            }
+          }).catch((err) => {
+            console.error('[proxy] createPageWithMarkdown error:', err);
+          });
         }
+      } catch {
+        // JSON 파싱 실패 — 무시
       }
     });
 
     client.on('close', () => {
-      console.log('[proxy] client disconnected');
-      // 세션 종료 시 마지막 텍스트 즉시 분류
+      console.log(`[proxy] client disconnected (session=${sessionId})`);
       buffer.flush().catch(console.error).finally(() => buffer.destroy());
+      unregisterSession(sessionId);
       if (dg.readyState === WebSocket.OPEN) {
         dg.send(JSON.stringify({ type: 'CloseStream' }));
         dg.close();
@@ -148,6 +349,7 @@ export function createDeepgramProxy(port: number): WebSocketServer {
     client.on('error', (err) => {
       console.error('[proxy] client error:', err.message);
       buffer.destroy();
+      unregisterSession(sessionId);
       dg.close();
     });
   });

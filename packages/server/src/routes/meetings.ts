@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { processTranscript } from '../services/ai/agent.js';
+import { loadConfig } from '../services/config.js';
 import type { TranscriptSegment, WorkspaceConfig } from '@notion-ai/shared';
 
 const meetings = new Hono();
@@ -45,10 +46,26 @@ meetings.post('/process', async (c) => {
 
   const kanbanDbId      = workspaceConfig?.kanbanDbId     ?? process.env['NOTION_KANBAN_DB_ID'];
   const actionItemsDbId = workspaceConfig?.actionItemsDbId ?? process.env['NOTION_ACTION_ITEMS_DB_ID'];
+
+  // 스키마: 요청에 없으면 Redis에서 보완
+  let kanbanDbSchema      = workspaceConfig?.kanbanDbSchema;
+  let actionItemsDbSchema = workspaceConfig?.actionItemsDbSchema;
+  if (!kanbanDbSchema || !actionItemsDbSchema) {
+    try {
+      const stored = await loadConfig('env-user');
+      if (stored) {
+        if (!kanbanDbSchema      && stored.kanbanDbSchema)      kanbanDbSchema      = stored.kanbanDbSchema;
+        if (!actionItemsDbSchema && stored.actionItemsDbSchema) actionItemsDbSchema = stored.actionItemsDbSchema;
+      }
+    } catch { /* 스키마 없어도 동작 */ }
+  }
+
   const config: import('../services/notion/executor.js').WorkspaceConfig = {
     parentPageId: notionPageId,
-    ...(kanbanDbId      ? { kanbanDbId }      : {}),
-    ...(actionItemsDbId ? { actionItemsDbId } : {}),
+    ...(kanbanDbId          ? { kanbanDbId }          : {}),
+    ...(kanbanDbSchema      ? { kanbanDbSchema }      : {}),
+    ...(actionItemsDbId     ? { actionItemsDbId }     : {}),
+    ...(actionItemsDbSchema ? { actionItemsDbSchema } : {}),
   };
 
   console.log(`[meetings] processing ${transcriptSegments.length} segments (${transcript.split('\n').length} lines)`);
