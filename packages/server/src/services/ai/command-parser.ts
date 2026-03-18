@@ -61,7 +61,7 @@ function buildSystemPrompt(knowledgeContext: string): string {
 
 ${knowledgeContext}
 
-## 출력 형식 (JSON만 반환, 다른 텍스트 없음)
+## 출력 형식 (단일 JSON 객체만 반환, 배열 금지, 다른 텍스트 없음)
 {
   "commandType": "query_and_display|move_items|create_items|update_properties|summarize|navigate",
   "targetDb": "DB명 (해당 시)",
@@ -90,6 +90,37 @@ export interface CommandParseInput {
   knowledgeContext: string;
 }
 
+// ── JSON 추출 헬퍼 ────────────────────────────────────────────────
+//
+// 모델이 JSON 앞뒤에 설명 텍스트나 코드 펜스를 붙이는 경우 대응.
+// 첫 번째 '{' ~ 마지막 '}' 사이를 추출해 파싱.
+
+function extractJson(text: string): Record<string, unknown> | null {
+  const cleaned = text.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
+
+  // 모델이 배열로 응답한 경우: 첫 번째 객체를 추출
+  if (cleaned.trimStart().startsWith('[')) {
+    const arrEnd = cleaned.lastIndexOf(']');
+    if (arrEnd !== -1) {
+      try {
+        const arr = JSON.parse(cleaned.slice(cleaned.indexOf('['), arrEnd + 1)) as unknown[];
+        if (Array.isArray(arr) && arr.length > 0 && typeof arr[0] === 'object' && arr[0] !== null) {
+          return arr[0] as Record<string, unknown>;
+        }
+      } catch { /* fall through */ }
+    }
+  }
+
+  const start = cleaned.indexOf('{');
+  const end   = cleaned.lastIndexOf('}');
+  if (start === -1 || end === -1 || end <= start) return null;
+  try {
+    return JSON.parse(cleaned.slice(start, end + 1)) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
 // ── parseCommand ──────────────────────────────────────────────────
 
 export async function parseCommand(
@@ -111,16 +142,10 @@ export async function parseCommand(
     const raw = response.content
       .filter((b): b is Anthropic.TextBlock => b.type === 'text')
       .map((b) => b.text)
-      .join('')
-      .replace(/```json\s*/gi, '')
-      .replace(/```\s*/g, '')
-      .trim();
+      .join('');
 
-    const start = raw.indexOf('{');
-    const end   = raw.lastIndexOf('}');
-    if (start === -1 || end <= start) throw new Error('JSON not found in response');
-
-    const parsed = JSON.parse(raw.slice(start, end + 1)) as Record<string, unknown>;
+    const parsed = extractJson(raw);
+    if (!parsed) throw new Error(`JSON not found in response: "${raw.slice(0, 100)}..."`);
 
     // ── 필드 정규화 ─────────────────────────────────────────────
 

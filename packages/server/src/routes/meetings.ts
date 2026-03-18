@@ -287,9 +287,18 @@ meetings.post('/finalize', async (c) => {
   const allActions: ActionResult[] = [];
 
   // ── 2. Claude Sonnet으로 최종 회의록 생성 ───────────────────────
+  // knowledge 세션: DB 쓰기(add_action_item, update_kanban_status)는 live 중
+  // voice command 파이프라인이 이미 처리했으므로 agent에게 DB ID를 숨겨 중복 방지.
+  const agentConfig = (() => {
+    if (!knowledge) return config;
+    // knowledge 세션: kanbanDbId/actionItemsDbId를 제거해 agent DB 쓰기 방지
+    const { kanbanDbId: _k, actionItemsDbId: _a, ...rest } = config;
+    return rest;
+  })();
+
   let agentResult;
   try {
-    agentResult = await processTranscript(transcript, config);
+    agentResult = await processTranscript(transcript, agentConfig);
     allActions.push(...agentResult.actions);
   } catch (err) {
     console.error('[finalize] processTranscript error:', err);

@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import type {
   WorkspaceScanResult,
   SavedWorkspaceConfig,
-  NotionDatabase,
   TeamMemberMapping,
 } from '@notion-ai/shared';
 
@@ -18,29 +17,6 @@ async function apiFetch(path: string, opts?: RequestInit) {
   };
   if (notionJwt) headers['Authorization'] = `Bearer ${notionJwt}`;
   return fetch(`${SERVER_URL}${path}`, { ...opts, headers });
-}
-
-// ── DB 속성 미리보기 ─────────────────────────────────────────────
-
-function DbPreview({ db }: { db: NotionDatabase }) {
-  return (
-    <div className="mt-1.5 px-2.5 py-2 rounded-md bg-[#f7f6f3] dark:bg-[#252525]">
-      <p className="text-[11px] font-medium text-[#9b9a97] mb-1.5">속성</p>
-      <div className="flex flex-wrap gap-1">
-        {db.properties.slice(0, 8).map((p) => (
-          <span key={p.id}
-                className="inline-flex px-1.5 py-0.5 rounded text-[10px] font-medium
-                           bg-[#efedea] dark:bg-[#2f2f2f]
-                           text-[#37352f] dark:text-[#ffffffcf]">
-            {p.name}
-          </span>
-        ))}
-        {db.properties.length > 8 && (
-          <span className="text-[10px] text-[#9b9a97]">+{db.properties.length - 8}</span>
-        )}
-      </div>
-    </div>
-  );
 }
 
 // ── 셀렉트 ──────────────────────────────────────────────────────
@@ -197,15 +173,9 @@ export default function Settings({ onBack }: { onBack: () => void }) {
     }
   };
 
-  const pageOptions   = (scanResult?.pages ?? []).map((p) => ({
+  const pageOptions = (scanResult?.pages ?? []).map((p) => ({
     value: p.id, label: `${p.emoji ?? ''} ${p.title}`.trim(),
   }));
-  const dbOptions     = (scanResult?.databases ?? []).map((db) => ({
-    value: db.id, label: db.title,
-  }));
-
-  const kanbanDb      = scanResult?.databases.find((db) => db.id === config.kanbanDbId);
-  const actionItemsDb = scanResult?.databases.find((db) => db.id === config.actionItemsDbId);
 
   const addMember = () =>
     setConfig((c) => ({ ...c, teamMembers: [...(c.teamMembers ?? []), { transcriptName: '' }] }));
@@ -271,40 +241,6 @@ export default function Settings({ onBack }: { onBack: () => void }) {
               options={pageOptions}
               placeholder="페이지 선택…"
             />
-          ) : (
-            <p className="text-[12px] text-[#9b9a97]">스캔을 먼저 실행하세요</p>
-          )}
-        </Section>
-
-        {/* 스프린트 보드 */}
-        <Section title="스프린트 보드">
-          {dbOptions.length > 0 ? (
-            <>
-              <Select
-                value={config.kanbanDbId ?? ''}
-                onChange={(v) => setConfig((c) => ({ ...c, kanbanDbId: v || undefined }))}
-                options={dbOptions}
-                placeholder="선택 안함"
-              />
-              {kanbanDb && <DbPreview db={kanbanDb} />}
-            </>
-          ) : (
-            <p className="text-[12px] text-[#9b9a97]">스캔을 먼저 실행하세요</p>
-          )}
-        </Section>
-
-        {/* 액션 아이템 DB */}
-        <Section title="액션 아이템 DB">
-          {dbOptions.length > 0 ? (
-            <>
-              <Select
-                value={config.actionItemsDbId ?? ''}
-                onChange={(v) => setConfig((c) => ({ ...c, actionItemsDbId: v || undefined }))}
-                options={dbOptions}
-                placeholder="선택 안함"
-              />
-              {actionItemsDb && <DbPreview db={actionItemsDb} />}
-            </>
           ) : (
             <p className="text-[12px] text-[#9b9a97]">스캔을 먼저 실행하세요</p>
           )}

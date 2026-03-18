@@ -522,8 +522,8 @@ export async function executeNotionAction(
         const inp = normalizeKanbanStatusInput(input) as unknown as UpdateKanbanStatusInput;
         const { dbId, dsId } = await ensureKanbanDb(config);
 
-        // 상태 옵션 결정
-        const statusField = config.kanbanDbSchema?.statusProp ?? { name: '상태', valueType: 'select' as const, options: [] };
+        // 상태 옵션 결정 (스키마 없을 때 기본값: Notion 신규 DB는 status 타입)
+        const statusField = config.kanbanDbSchema?.statusProp ?? { name: '상태', valueType: 'status' as const, options: [] };
         const resolvedStatus = statusField.options?.length
           ? (matchOption(inp.new_status, statusField.options) ?? inp.new_status)
           : inp.new_status;

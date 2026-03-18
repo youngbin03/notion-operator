@@ -89,12 +89,6 @@ export type WebSocketMessage =
 // ── 회의 처리 API ────────────────────────────────────────────────
 
 export interface WorkspaceConfig {
-  kanbanDbId?: string;
-  kanbanDataSourceId?: string;
-  kanbanDbSchema?: import('./workspace.js').DbSchema;
-  actionItemsDbId?: string;
-  actionItemsDataSourceId?: string;
-  actionItemsDbSchema?: import('./workspace.js').DbSchema;
   teamMembers?: string[];
 }
 

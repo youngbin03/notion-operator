@@ -8,7 +8,6 @@ import type {
   NotionDatabase,
   NotionDatabaseProperty,
   NotionWorkspaceUser,
-  DbSchema,
 } from '@notion-ai/shared';
 
 const workspace = new Hono();
@@ -115,66 +114,6 @@ workspace.get('/scan', async (c) => {
   }
 });
 
-// ── DB ID로 Notion 검색 후 스키마 조회 ────────────────────────────
-async function fetchAndAnalyzeSchema(dbId: string): Promise<DbSchema | undefined> {
-  try {
-    // data_source 검색으로 실제 속성명 조회
-    const res = await notionFetch<NotionSearchResult>('/search', {
-      method: 'POST',
-      body: JSON.stringify({
-        filter: { value: 'data_source', property: 'object' },
-        page_size: 100,
-      }),
-    });
-    const match = res.results.find((ds) => (ds as any).id === dbId);
-    if (match) {
-      const props = parseDbProperties(match);
-      return analyzeDbSchema(props);
-    }
-    console.warn(`[workspace] DB 스키마 조회 실패: ID ${dbId} not found in search`);
-  } catch (err) {
-    console.warn(`[workspace] DB 스키마 조회 오류: ${err}`);
-  }
-  return undefined;
-}
-
-// ── DB 속성 스키마 분석 ────────────────────────────────────────────
-/**
- * NotionDatabaseProperty[] 배열에서 실제 속성명을 추출하여 DbSchema 반환
- * scan에서 이미 properties를 받아왔으므로 추가 API 호출 불필요
- */
-function analyzeDbSchema(properties: NotionDatabaseProperty[]): DbSchema {
-  let titleProp = 'title';  // fallback
-  let statusProp: DbSchema['statusProp'];
-  let assigneeProp: DbSchema['assigneeProp'];
-  let dateProp: string | undefined;
-  let priorityProp: string | undefined;
-
-  // status 타입 우선 탐색 (두 번 순회: 첫 번째는 정확한 타입, 두 번째는 select 폴백)
-  for (const p of properties) {
-    if (p.type === 'title') titleProp = p.name;
-    else if (p.type === 'status' && !statusProp)   statusProp = { name: p.name, valueType: 'status' };
-    else if (p.type === 'date'   && !dateProp)     dateProp = p.name;
-    else if ((p.type === 'people' || p.type === 'rich_text') && !assigneeProp)
-      assigneeProp = { name: p.name, valueType: p.type as 'rich_text' | 'people' };
-    else if (p.type === 'select') {
-      // options에 high/medium/low가 있으면 priority, 아니면 status 폴백
-      const opts = p.options?.map((o) => o.name.toLowerCase()) ?? [];
-      const isPriority = opts.some((n) => ['high', 'medium', 'low'].includes(n));
-      if (isPriority && !priorityProp) priorityProp = p.name;
-      else if (!statusProp) statusProp = { name: p.name, valueType: 'select' };
-    }
-  }
-
-  console.log(`[workspace] DB 스키마 분석: title="${titleProp}", status=${JSON.stringify(statusProp)}, date="${dateProp}", assignee=${JSON.stringify(assigneeProp)}, priority="${priorityProp}"`);
-  const schema: DbSchema = { titleProp };
-  if (statusProp)   schema.statusProp   = statusProp;
-  if (assigneeProp) schema.assigneeProp = assigneeProp;
-  if (dateProp)     schema.dateProp     = dateProp;
-  if (priorityProp) schema.priorityProp = priorityProp;
-  return schema;
-}
-
 // ── GET /api/workspace/config ─────────────────────────────────────
 workspace.get('/config', async (c) => {
   const userId = (c as any).get?.('userId') as string | undefined ?? 'env-user';
@@ -195,26 +134,11 @@ workspace.post('/config', async (c) => {
     return c.json({ ok: false, error: 'meetingNotesParentId 필수' }, 400);
   }
 
-  // ── 선택된 DB의 실제 속성 스키마 분석 ─────────────────────────
-  // 프론트엔드가 dbProperties를 함께 전송한 경우 사용, 없으면 Notion 검색으로 조회
-  if (body.kanbanDbId && !body.kanbanDbSchema) {
-    const schema = await fetchAndAnalyzeSchema(body.kanbanDbId);
-    if (schema) body.kanbanDbSchema = schema;
-  }
-  if (body.actionItemsDbId && !body.actionItemsDbSchema) {
-    const schema = await fetchAndAnalyzeSchema(body.actionItemsDbId);
-    if (schema) body.actionItemsDbSchema = schema;
-  }
-
   const userId = (c as any).get?.('userId') as string | undefined ?? 'env-user';
   await saveConfig(body, userId);
 
   console.log(`[workspace] config saved for ${userId}:`, {
     meetingNotesParentId: body.meetingNotesParentId,
-    kanbanDbId:           body.kanbanDbId,
-    kanbanDbSchema:       body.kanbanDbSchema,
-    actionItemsDbId:      body.actionItemsDbId,
-    actionItemsDbSchema:  body.actionItemsDbSchema,
     teamMembers:          body.teamMembers?.length ?? 0,
   });
 

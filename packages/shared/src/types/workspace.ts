@@ -73,21 +73,9 @@ export interface DbSchema {
 }
 
 export interface SavedWorkspaceConfig {
-  /** 회의록 저장 상위 페이지 ID */
+  /** 회의록 저장 상위 페이지 ID (유저가 현재 열고 있는 Notion 프로젝트 페이지) */
   meetingNotesParentId: string;
-  /** 스프린트 보드 DB ID */
-  kanbanDbId?: string;
-  /** 스프린트 보드 data_source ID (row 생성 시 사용) */
-  kanbanDataSourceId?: string;
-  /** 스프린트 보드 DB 실제 속성 스키마 */
-  kanbanDbSchema?: DbSchema;
-  /** 액션 아이템 DB ID */
-  actionItemsDbId?: string;
-  /** 액션 아이템 data_source ID (row 생성 시 사용) */
-  actionItemsDataSourceId?: string;
-  /** 액션 아이템 DB 실제 속성 스키마 */
-  actionItemsDbSchema?: DbSchema;
-  /** 팀원 매핑 */
+  /** 팀원 매핑 (전사 이름 → Notion 유저 ID) */
   teamMembers?: TeamMemberMapping[];
 }
 

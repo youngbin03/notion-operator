@@ -1,0 +1,1 @@
+import"./_virtual_wxt-html-plugins-DPbbfBKe.js";document.getElementById("btn").addEventListener("click",()=>{chrome.tabs.query({active:!0,currentWindow:!0},n=>{var t;const e=(t=n[0])==null?void 0:t.id;e!==void 0&&chrome.sidePanel.open({tabId:e}),window.close()})});

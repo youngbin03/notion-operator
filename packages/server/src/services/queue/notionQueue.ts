@@ -99,12 +99,28 @@ export const JOB_PRIORITY: Record<NotionJobData['type'], number> = {
 
 const clientSenders = new Map<string, (msg: unknown) => void>();
 
+// KnowledgeExecutor가 직접 Notion API를 호출하는 세션 추적.
+// 이 플래그가 있는 세션에서 온 create-db-item/update-db-item BullMQ 작업은
+// 레거시 executor 경로에서 발생한 중복/오류 작업이므로 스킵한다.
+const knowledgeSessions = new Set<string>();
+
 export function registerSession(sessionId: string, send: (msg: unknown) => void): void {
   clientSenders.set(sessionId, send);
 }
 
 export function unregisterSession(sessionId: string): void {
   clientSenders.delete(sessionId);
+  knowledgeSessions.delete(sessionId);
+}
+
+/** KnowledgeExecutor 활성화 시 호출 — 이후 레거시 DB 작업 스킵 */
+export function markSessionHasKnowledge(sessionId: string): void {
+  knowledgeSessions.add(sessionId);
+}
+
+/** worker에서 create-db-item/update-db-item 스킵 여부 확인 */
+export function sessionHasKnowledge(sessionId: string): boolean {
+  return knowledgeSessions.has(sessionId);
 }
 
 export function notifySession(sessionId: string, msg: unknown): void {

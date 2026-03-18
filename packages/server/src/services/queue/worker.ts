@@ -1,5 +1,5 @@
 import { Worker } from 'bullmq';
-import { redisConnection, notifySession, type NotionJobData } from './notionQueue.js';
+import { redisConnection, notifySession, sessionHasKnowledge, type NotionJobData } from './notionQueue.js';
 import { appendBlocks } from '../notion/pages.js';
 import { createDatabaseItem, createDataSourceItem, updateDatabaseItem } from '../notion/databases.js';
 import { notionFetch } from '../notion/client.js';
@@ -76,31 +76,51 @@ export function startNotionWorker(): void {
         }
 
         case 'create-db-item': {
-          const { dataSourceId, properties } = data;
+          const { sessionId, dataSourceId, properties } = data;
+
+          // KnowledgeExecutor가 활성화된 세션에서 온 레거시 큐 작업 → 스킵
+          // (knowledge 세션은 KnowledgeExecutor가 Notion API를 직접 호출)
+          if (sessionHasKnowledge(sessionId)) {
+            console.log(`[worker] create-db-item skipped: session ${sessionId} uses KnowledgeExecutor`);
+            return { skipped: true, reason: 'knowledge_active' };
+          }
+
           let page;
           try {
-            // database_id 우선 (원본 ID를 그대로 사용 — data_source_id 변환 없음)
-            page = await createDatabaseItem(dataSourceId, properties);
+            // data_source_id 우선 (Notion 2026-03-11: data_source_id가 database_id보다 우선)
+            page = await createDataSourceItem(dataSourceId, properties);
           } catch (err) {
             const s = String(err);
-            // "expected to be status": select → status 자동 변환 후 재시도
             if (s.includes('expected to be status')) {
+              // select → status 자동 변환 후 재시도
               console.warn(`[worker] status 타입 오류 감지 → select→status 변환 후 재시도`);
               const fixedProps = fixSelectToStatus(properties);
-              page = await createDatabaseItem(dataSourceId, fixedProps);
-            // property 이름 오류 (status 오류 없이 단독)는 폴백해도 해결 안 됨 → throw
+              try {
+                page = await createDataSourceItem(dataSourceId, fixedProps);
+              } catch {
+                page = await createDatabaseItem(dataSourceId, fixedProps);
+              }
             } else if (s.includes('is not a property that exists')) {
+              // 속성명 오류 — 폴백해도 해결 안 됨 → throw
               throw err;
             } else {
-              console.warn(`[worker] createDatabaseItem 실패, data_source_id 폴백: ${s}`);
-              page = await createDataSourceItem(dataSourceId, properties);
+              // data_source_id가 실제로 database_id인 경우를 위한 폴백
+              console.warn(`[worker] createDataSourceItem 실패, database_id 폴백: ${s}`);
+              page = await createDatabaseItem(dataSourceId, properties);
             }
           }
           return { pageId: page.id };
         }
 
         case 'update-db-item': {
-          const { pageId, properties } = data;
+          const { sessionId, pageId, properties } = data;
+
+          // KnowledgeExecutor 활성 세션 → 스킵
+          if (sessionHasKnowledge(sessionId)) {
+            console.log(`[worker] update-db-item skipped: session ${sessionId} uses KnowledgeExecutor`);
+            return { skipped: true, reason: 'knowledge_active' };
+          }
+
           await updateDatabaseItem(pageId, properties);
           return { pageId };
         }

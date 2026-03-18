@@ -30,6 +30,14 @@ export class TranscriptBuffer {
   private classifiedHashes   = new Set<string>();  // 중복 분류 방지용 해시
   private commandDedupSet    = new Set<string>(); // 명령 중복 감지 방지
 
+  private pendingCommandChunk:       string | null = null; // 10자 미만 단편 누적용
+  private commandClaimedTimestamps = new Set<number>(); // knowledge 세션: 명령 처리 완료된 세그먼트
+  private destroyed                = false;             // destroy() 후 콜백 차단
+
+  // knowledge 로드 완료 대기 Promise (knowledge 없이 명령이 도착한 경우 최대 15초 대기)
+  private knowledgeReadyResolve: ((k: ProjectKnowledge) => void) | null = null;
+  private knowledgeReadyPromise: Promise<ProjectKnowledge>;
+
   private classifierTimer: ReturnType<typeof setInterval> | null = null;
   private updaterTimer:    ReturnType<typeof setInterval> | null = null;
 
@@ -39,6 +47,10 @@ export class TranscriptBuffer {
     private readonly onVoiceCommand?:    (cmd: ParsedCommand, rawText: string) => void,
     private knowledge?:                  ProjectKnowledge,
   ) {
+    this.knowledgeReadyPromise = new Promise<ProjectKnowledge>((resolve) => {
+      this.knowledgeReadyResolve = resolve;
+    });
+
     // 5초마다 분류
     this.classifierTimer = setInterval(
       () => { this.runClassifier().catch(console.error); },
@@ -58,6 +70,10 @@ export class TranscriptBuffer {
 
   setKnowledge(knowledge: ProjectKnowledge): void {
     this.knowledge = knowledge;
+    if (this.knowledgeReadyResolve) {
+      this.knowledgeReadyResolve(knowledge);
+      this.knowledgeReadyResolve = null;
+    }
   }
 
   // ── 세그먼트 추가 (final transcript only) ──────────────────────
@@ -75,6 +91,14 @@ export class TranscriptBuffer {
 
     // ── 명령 감지: 실시간 per-segment ────────────────────────────
     if (this.onVoiceCommand && checkCommandKeyword(text, this.knowledge)) {
+      if (this.knowledge) {
+        // knowledge 세션: 이 세그먼트는 명령으로 처리 → classifier 제외
+        this.commandClaimedTimestamps.add(timestamp);
+        setTimeout(
+          () => this.commandClaimedTimestamps.delete(timestamp),
+          CONTEXT_WINDOW_MS,
+        );
+      }
       this.runCommandDetection(text).catch(console.error);
     }
   }
@@ -92,8 +116,21 @@ export class TranscriptBuffer {
   // ── 명령 감지 → 파싱 파이프라인 ─────────────────────────────────
 
   private async runCommandDetection(text: string): Promise<void> {
+    // ── 짧은 단편 처리: 10자 미만이면 pending으로 저장하고 다음 세그먼트와 합침 ──
+    if (text.trim().length < 10) {
+      this.pendingCommandChunk = text.trim();
+      console.log(`[buffer] short chunk stored as pending: "${text.trim()}"`);
+      return;
+    }
+
+    // pending chunk가 있으면 앞에 붙여서 fullText 생성
+    const fullText = this.pendingCommandChunk
+      ? `${this.pendingCommandChunk} ${text}`
+      : text;
+    this.pendingCommandChunk = null;
+
     // 60초 내 동일 텍스트 중복 처리 방지
-    const dedupKey = text.trim().slice(0, 80);
+    const dedupKey = fullText.trim().slice(0, 80);
     if (this.commandDedupSet.has(dedupKey)) return;
     this.commandDedupSet.add(dedupKey);
     setTimeout(() => this.commandDedupSet.delete(dedupKey), 60_000);
@@ -103,35 +140,75 @@ export class TranscriptBuffer {
       .map((s) => `[S${s.speaker}] ${s.text}`)
       .join(' ');
 
-    console.log(`[buffer] command prefilter pass: "${text.slice(0, 50)}..."`);
+    console.log(`[buffer] command prefilter pass: "${fullText.slice(0, 50)}"`);
 
     const detection = await detectCommand({
-      text,
+      text:         fullText,
       recentContext,
       hasKnowledge: !!this.knowledge,
     });
 
     if (!detection.isCommand || detection.confidence < 0.85) {
-      console.log(`[buffer] not a command (${detection.confidence.toFixed(2)}), fallback to classifier`);
-      return; // classifier가 별도 타이머로 처리
+      console.log(`[buffer] not a command (conf=${detection.confidence.toFixed(2)})`);
+      return;
     }
 
-    console.log(`[buffer] voice command detected (${detection.confidence.toFixed(2)}): "${text.slice(0, 50)}"`);
+    console.log(`[buffer] voice command detected (conf=${detection.confidence.toFixed(2)}): "${fullText.slice(0, 50)}"`);
 
-    const knowledgeContext = this.knowledge
-      ? buildKnowledgeContext(this.knowledge)
+    // knowledge가 아직 로드 중이면 최대 15초 대기 → parseCommand에 올바른 컨텍스트 전달
+    let activeKnowledge = this.knowledge;
+    if (!activeKnowledge && this.onVoiceCommand) {
+      console.log('[buffer] waiting for knowledge to load (max 15s)...');
+      const timeout = new Promise<null>((res) => setTimeout(() => res(null), 15_000));
+      activeKnowledge = await Promise.race([this.knowledgeReadyPromise, timeout]) ?? undefined;
+      if (activeKnowledge) {
+        console.log('[buffer] knowledge ready, continuing parse');
+      } else {
+        console.log('[buffer] knowledge wait timed out, parsing without context');
+      }
+    }
+
+    // 세션이 종료된 경우 실행 취소
+    if (this.destroyed) {
+      console.log('[buffer] session destroyed, aborting command detection');
+      return;
+    }
+
+    const knowledgeContext = activeKnowledge
+      ? buildKnowledgeContext(activeKnowledge)
       : '';
 
-    const parsed = await parseCommand({ text, knowledgeContext });
-    console.log(`[buffer] command parsed: ${parsed.commandType} (confidence=${parsed.confidence.toFixed(2)})`);
+    // 최근 3개 세그먼트 + fullText로 컨텍스트 구성 → 파서가 더 정확하게 해석
+    const contextText = [
+      ...this.segments.slice(-4, -1).map((s) => s.text),
+      fullText,
+    ].join(' ');
 
-    this.onVoiceCommand!(parsed, text);
+    const parsed = await parseCommand({ text: contextText, knowledgeContext });
+    console.log(`[buffer] command parsed: ${parsed.commandType} (conf=${parsed.confidence.toFixed(2)})`);
+
+    // confidence 0.5 미만이면 신뢰도 부족 → 실행 안 함
+    if (parsed.confidence < 0.5) {
+      console.log(`[buffer] command ignored: low confidence (${parsed.confidence.toFixed(2)})`);
+      return;
+    }
+
+    // 세션 종료 후 도착한 결과 → 폐기
+    if (this.destroyed) {
+      console.log('[buffer] session destroyed after parse, discarding command');
+      return;
+    }
+
+    this.onVoiceCommand!(parsed, fullText);
   }
 
   // ── 분류 실행 ────────────────────────────────────────────────────
 
   private getContextText(): string {
-    return this.segments.map((s) => `[S${s.speaker}] ${s.text}`).join(' ');
+    return this.segments
+      .filter((s) => !this.commandClaimedTimestamps.has(s.timestamp))
+      .map((s) => `[S${s.speaker}] ${s.text}`)
+      .join(' ');
   }
 
   private async runClassifier(): Promise<void> {
@@ -195,6 +272,7 @@ export class TranscriptBuffer {
   // ── 정리 ─────────────────────────────────────────────────────────
 
   destroy(): void {
+    this.destroyed = true;
     if (this.classifierTimer) { clearInterval(this.classifierTimer); this.classifierTimer = null; }
     if (this.updaterTimer)    { clearInterval(this.updaterTimer);    this.updaterTimer    = null; }
     this.segments    = [];

@@ -1,5 +1,6 @@
 import { notionFetch } from '../notion/client.js';
 import { appendBlocks } from '../notion/pages.js';
+import { updatePageViaMcp, createDbPageViaMcp } from '../notion/mcp-client.js';
 import type {
   ProjectKnowledge,
   DatabaseKnowledge,
@@ -82,9 +83,11 @@ function buildPropertyPayload(
 ): Record<string, unknown> {
   const schema = db.schema;
 
-  // status 속성
+  // status / select 속성: Notion API 타입에 맞는 래퍼 사용
   if (schema.statusProp && schema.statusProp.name === prop) {
-    return { [prop]: { status: { name: value } } };
+    return schema.statusProp.type === 'status'
+      ? { [prop]: { status: { name: value } } }
+      : { [prop]: { select:  { name: value } } };
   }
 
   // select 속성
@@ -157,30 +160,89 @@ function formatList(items: KnowledgeItem[], _db: DatabaseKnowledge): string {
   return items.map((i) => `- ${i.title}${i.status ? ` (${i.status})` : ''}`).join('\n');
 }
 
+// ── MCP 속성 포맷 빌더 (SQLite-like: 단순 문자열) ─────────────────
+//
+// Notion MCP 서버가 수용하는 간소화 포맷.
+// REST 타입 래퍼( { status:{name} }, { people:[...] } )와 달리
+// 단순 문자열 값으로 표현한다:
+//   status/select/text : "propName" → "값"
+//   date               : "date:propName:start" → "YYYY-MM-DD"
+//   person             : "propName" → "userId"
+//   relation           : "propName" → "targetPageId"
+
+function buildMcpProps(
+  db:        DatabaseKnowledge,
+  propWrites: Array<{ prop: string; value: string }>,
+  knowledge: ProjectKnowledge,
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const { prop, value } of propWrites) {
+    const schema = db.schema;
+    if (schema.dateProp === prop) {
+      result[`date:${prop}:start`] = value;
+    } else if (schema.personProp === prop) {
+      const member = knowledge.teamMembers.find(
+        (m) => m.name === value || m.name.includes(value) || value.includes(m.name),
+      );
+      result[prop] = member?.userId ?? value;
+    } else {
+      const relProp = schema.relationProps.find((r) => r.name === prop);
+      if (relProp) {
+        const targetDb   = knowledge.databases.find((d) => d.databaseId === relProp.targetDatabaseId);
+        const targetItem = targetDb?.items.find((i) => i.title === value || i.title.includes(value));
+        result[prop] = targetItem?.pageId ?? value;
+      } else {
+        // status / select / rich_text: 값을 그대로 문자열로
+        result[prop] = value;
+      }
+    }
+  }
+  return result;
+}
+
 // ── Notion API 헬퍼 ───────────────────────────────────────────────
 
+/**
+ * 페이지 속성 업데이트: MCP 우선, REST 폴백.
+ * mcpProps가 제공되면 MCP 경로를 시도하고, 실패 시 restProps로 REST 호출.
+ */
 async function patchPageProperties(
-  pageId:     string,
-  properties: Record<string, unknown>,
+  pageId:    string,
+  restProps: Record<string, unknown>,
+  mcpProps?: Record<string, string>,
 ): Promise<void> {
+  if (mcpProps && Object.keys(mcpProps).length > 0) {
+    const ok = await updatePageViaMcp(pageId, mcpProps).catch(() => false);
+    if (ok) return;
+  }
   await notionFetch(`/pages/${pageId}`, {
     method: 'PATCH',
-    body:   JSON.stringify({ properties }),
+    body:   JSON.stringify({ properties: restProps }),
   });
 }
 
+/**
+ * DB에 페이지 생성: MCP 우선, REST 폴백.
+ * mcpProps가 제공되면 MCP 경로를 시도하고, 실패 시 REST 호출.
+ */
 async function createDbPage(
   databaseId: string,
   title:      string,
   titleProp:  string,
-  properties: Record<string, unknown> = {},
+  restProps:  Record<string, unknown> = {},
+  mcpProps?:  Record<string, string>,
 ): Promise<string> {
+  if (mcpProps) {
+    const merged = { ...mcpProps, [titleProp]: title };
+    const pageId = await createDbPageViaMcp(databaseId, merged).catch(() => null);
+    if (pageId) return pageId;
+  }
   const res = await notionFetch<{ id: string }>('/pages', {
     method: 'POST',
     body:   JSON.stringify({
       parent:     { type: 'database_id', database_id: databaseId },
       properties: {
-        ...properties,
+        ...restProps,
         [titleProp]: { title: [{ text: { content: title } }] },
       },
     }),
@@ -493,16 +555,30 @@ export class KnowledgeExecutor {
 
     for (const item of items) {
       try {
-        const props: Record<string, unknown> = {
+        // REST 포맷
+        const restProps: Record<string, unknown> = {
           [targetRelation.prop]: { relation: [{ id: targetItem.pageId }] },
         };
+        // MCP 포맷 (SQLite-like)
+        const mcpPropWrites: Array<{ prop: string; value: string }> = [
+          { prop: targetRelation.prop, value: targetRelation.value },
+        ];
 
         if (resetStatus && db.schema.statusProp) {
-          props[db.schema.statusProp.name] = { status: { name: resetStatus } };
+          restProps[db.schema.statusProp.name] =
+            db.schema.statusProp.type === 'status'
+              ? { status: { name: resetStatus } }
+              : { select:  { name: resetStatus } };
+          mcpPropWrites.push({ prop: db.schema.statusProp.name, value: resetStatus });
         }
 
-        await patchPageProperties(item.pageId, props);
+        const mcpProps = buildMcpProps(db, mcpPropWrites, this.knowledge);
+        await patchPageProperties(item.pageId, restProps, mcpProps);
         successCount++;
+
+        // knowledge 스냅샷 즉시 동기화 → 후속 쿼리에서 이동된 항목 인식
+        item.properties[targetRelation.prop] = [targetItem.title];
+        if (resetStatus) item.status = resetStatus;
       } catch (err) {
         errors.push(`${item.title}: ${String(err)}`);
       }
@@ -542,12 +618,25 @@ export class KnowledgeExecutor {
 
     // command.defaultProperties가 있으면 스마트 기본값 위에 덮어씀
     const defaultProps: Record<string, unknown> = { ...smartProps };
+    const mcpDefaultWrites: Array<{ prop: string; value: string }> = [];
+
+    // 스마트 기본값 → MCP 포맷 변환
+    if (db.schema.statusProp && defaultStatus) {
+      mcpDefaultWrites.push({ prop: db.schema.statusProp.name, value: defaultStatus });
+    }
+    if (command.targetRelation) {
+      mcpDefaultWrites.push({ prop: command.targetRelation.prop, value: command.targetRelation.value });
+    }
+
     if (command.defaultProperties) {
       for (const [prop, value] of Object.entries(command.defaultProperties)) {
         const payload = buildPropertyPayload(db, prop, value, this.knowledge);
         Object.assign(defaultProps, payload);
+        mcpDefaultWrites.push({ prop, value });
       }
     }
+
+    const mcpDefaultProps = buildMcpProps(db, mcpDefaultWrites, this.knowledge);
 
     let successCount = 0;
     const errors: string[] = [];
@@ -555,7 +644,7 @@ export class KnowledgeExecutor {
     for (const itemName of items) {
       try {
         const pageId = await createDbPage(
-          db.databaseId, itemName, db.schema.titleProp, defaultProps,
+          db.databaseId, itemName, db.schema.titleProp, defaultProps, mcpDefaultProps,
         );
         successCount++;
 
@@ -631,12 +720,13 @@ export class KnowledgeExecutor {
 
       for (const item of items) {
         try {
-          const props: Record<string, unknown> = {};
+          const restProps: Record<string, unknown> = {};
           for (const upd of updates) {
             const payload = buildPropertyPayload(db, upd.prop, upd.value, this.knowledge);
-            Object.assign(props, payload);
+            Object.assign(restProps, payload);
           }
-          await patchPageProperties(item.pageId, props);
+          const mcpProps = buildMcpProps(db, updates, this.knowledge);
+          await patchPageProperties(item.pageId, restProps, mcpProps);
           totalSuccess++;
         } catch (err) {
           errors.push(`${item.title}: ${String(err)}`);

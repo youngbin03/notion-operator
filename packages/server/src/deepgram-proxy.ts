@@ -7,9 +7,7 @@ import { TranscriptBuffer, type BufferedSegment } from './services/transcription
 import { postprocessTranscript } from './services/transcription/postprocess.js';
 import type { ClassifiedEvent } from './services/ai/classifier.js';
 import { createPageWithMarkdown, getPage } from './services/notion/pages.js';
-import { registerSession, unregisterSession, enqueue } from './services/queue/notionQueue.js';
-import { enqueueNotionAction } from './services/notion/executor.js';
-import { MeetingEventType } from './services/ai/classifier.js';
+import { registerSession, unregisterSession, enqueue, markSessionHasKnowledge } from './services/queue/notionQueue.js';
 import { loadConfig, patchConfig } from './services/config.js';
 import { takePageSnapshot, type PageSnapshot } from './services/notion/page-snapshot.js';
 import { loadProjectKnowledge, knowledgeToSnapshot, type ProjectKnowledge } from './services/notion/knowledge-loader.js';
@@ -137,8 +135,16 @@ export function createDeepgramProxy(port: number): WebSocketServer {
 
     // ── TranscriptBuffer 초기화 ─────────────────────────────────
     const buffer = new TranscriptBuffer(
-      // ① 분류 이벤트 → 클라이언트 전달 + 큐 enqueue (actionable 이벤트)
+      // ① 분류 이벤트 → 클라이언트 전달
       (event: ClassifiedEvent) => {
+
+        // knowledge 세션: ACTION_ITEM/STATUS_UPDATE는 voice command 파이프라인이 처리.
+        // 이 두 타입을 client로 보내면 extension이 /events/execute(레거시 경로)를
+        // 호출할 수 있으므로, knowledge 로드 완료 후에는 전달하지 않는다.
+        if (pageKnowledge && (event.type === 'ACTION_ITEM' || event.type === 'STATUS_UPDATE')) {
+          console.log(`[proxy] classifier event skipped (knowledge session): ${event.type}`);
+          return;
+        }
 
         const meetingEvent = {
           id:            randomUUID(),
@@ -154,31 +160,6 @@ export function createDeepgramProxy(port: number): WebSocketServer {
         const msg: WebSocketMessage = { type: 'meeting_event', event: meetingEvent };
         if (client.readyState === WebSocket.OPEN) {
           client.send(JSON.stringify(msg));
-        }
-
-        // ACTION_ITEM / STATUS_UPDATE → 실시간 Notion DB 추가
-        if (
-          workspaceConfig &&
-          (event.type === MeetingEventType.ACTION_ITEM ||
-           event.type === MeetingEventType.STATUS_UPDATE)
-        ) {
-          const toolName = event.type === MeetingEventType.ACTION_ITEM
-            ? 'add_action_item'
-            : 'update_kanban_status';
-          // SavedWorkspaceConfig → executor WorkspaceConfig 변환
-          const execConfig: import('./services/notion/executor.js').WorkspaceConfig = {
-            parentPageId:              workspaceConfig.meetingNotesParentId,
-            ...(workspaceConfig.kanbanDbId              ? { kanbanDbId: workspaceConfig.kanbanDbId }                           : {}),
-            ...(workspaceConfig.kanbanDataSourceId      ? { kanbanDataSourceId: workspaceConfig.kanbanDataSourceId }           : {}),
-            ...(workspaceConfig.kanbanDbSchema          ? { kanbanDbSchema: workspaceConfig.kanbanDbSchema }                   : {}),
-            ...(workspaceConfig.actionItemsDbId         ? { actionItemsDbId: workspaceConfig.actionItemsDbId }                 : {}),
-            ...(workspaceConfig.actionItemsDataSourceId ? { actionItemsDataSourceId: workspaceConfig.actionItemsDataSourceId } : {}),
-            ...(workspaceConfig.actionItemsDbSchema     ? { actionItemsDbSchema: workspaceConfig.actionItemsDbSchema }         : {}),
-            ...(pageSnapshot                            ? { snapshot: pageSnapshot }                                           : {}),
-            ...(pageKnowledge                           ? { knowledge: pageKnowledge }                                          : {}),
-          };
-          enqueueNotionAction(toolName, event.extractedData, execConfig, sessionId)
-            .catch((err) => console.error(`[proxy] enqueueNotionAction(${toolName}) error:`, err));
         }
       },
 
@@ -368,35 +349,15 @@ export function createDeepgramProxy(port: number): WebSocketServer {
         if (msg.type === 'workspace_config' && msg.config) {
           workspaceConfig = msg.config;
 
-          // ── Redis에서 스키마 + dataSourceId 보완 (extension의 chrome.storage에는 없을 수 있음)
-          try {
-            const stored = await loadConfig('env-user');
-            if (stored) {
-              if (stored.kanbanDbSchema         && !workspaceConfig.kanbanDbSchema)
-                workspaceConfig.kanbanDbSchema         = stored.kanbanDbSchema;
-              if (stored.actionItemsDbSchema    && !workspaceConfig.actionItemsDbSchema)
-                workspaceConfig.actionItemsDbSchema    = stored.actionItemsDbSchema;
-              if (stored.kanbanDataSourceId     && !workspaceConfig.kanbanDataSourceId)
-                workspaceConfig.kanbanDataSourceId     = stored.kanbanDataSourceId;
-              if (stored.actionItemsDataSourceId && !workspaceConfig.actionItemsDataSourceId)
-                workspaceConfig.actionItemsDataSourceId = stored.actionItemsDataSourceId;
-            }
-          } catch { /* 스키마 없어도 동작 가능 */ }
-
-          // meetingNotesParentId를 Redis에 저장 — finalize 시 DB ID 오염 방어에 사용
+          // meetingNotesParentId를 Redis에 저장
           if (workspaceConfig.meetingNotesParentId) {
             patchConfig({ meetingNotesParentId: workspaceConfig.meetingNotesParentId })
               .catch((err) => console.warn('[proxy] patchConfig meetingNotesParentId 실패:', err));
           }
 
           console.log(`[proxy] workspace_config received (session=${sessionId}):`, {
-            parentPageId:             workspaceConfig.meetingNotesParentId,
-            kanbanDbId:               workspaceConfig.kanbanDbId,
-            kanbanDataSourceId:       workspaceConfig.kanbanDataSourceId,
-            kanbanDbSchema:           workspaceConfig.kanbanDbSchema,
-            actionItemsDbId:          workspaceConfig.actionItemsDbId,
-            actionItemsDataSourceId:  workspaceConfig.actionItemsDataSourceId,
-            actionItemsDbSchema:      workspaceConfig.actionItemsDbSchema,
+            parentPageId: workspaceConfig.meetingNotesParentId,
+            teamMembers:  workspaceConfig.teamMembers?.length ?? 0,
           });
 
           // ── parentPageId 사전 검증 ─────────────────────────────
@@ -419,6 +380,7 @@ export function createDeepgramProxy(port: number): WebSocketServer {
               pageKnowledge = knowledge;
               pageSnapshot  = knowledgeToSnapshot(knowledge);
               buffer.setKnowledge(knowledge); // 명령 감지에 knowledge 주입
+              markSessionHasKnowledge(sessionId); // BullMQ 레거시 DB 작업 스킵 플래그
               console.log(
                 `[proxy] knowledge ready: ${knowledge.databases.length}개 DB, ` +
                 `${knowledge.teamMembers.length}명 팀원 (session=${sessionId})`,
@@ -427,7 +389,7 @@ export function createDeepgramProxy(port: number): WebSocketServer {
             .catch((err) => {
               // knowledge 실패 시 기존 snapshot으로 폴백
               console.warn(`[proxy] knowledge 로드 실패, snapshot 폴백 (session=${sessionId}):`, err);
-              takePageSnapshot(parentId, workspaceConfig?.kanbanDbId, workspaceConfig?.actionItemsDbId)
+              takePageSnapshot(parentId)
                 .then((snap) => { pageSnapshot = snap; })
                 .catch(console.warn);
             });

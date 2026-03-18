@@ -209,6 +209,41 @@ export async function updateView(
   return result;
 }
 
+// ── 페이지 쓰기 (SQLite-like 속성 형식) ──────────────────────────
+//
+// Notion MCP 서버는 단순 문자열 값을 속성으로 받아 내부에서 타입 래퍼 변환.
+// 예: { "상태": "진행 중" }, { "date:마감일:start": "2026-03-25" }
+// MCP 연결 불가 시 false/null 반환 → 호출 측에서 REST 폴백 처리.
+
+/**
+ * MCP로 페이지 속성 업데이트 (SQLite-like 속성 형식)
+ * @returns 성공 여부 (false면 REST 폴백 필요)
+ */
+export async function updatePageViaMcp(
+  pageId: string,
+  properties: Record<string, string>,
+): Promise<boolean> {
+  const result = await callTool('notion-update-page', { page_id: pageId, properties });
+  return result !== null;
+}
+
+/**
+ * MCP로 DB에 페이지 생성 (SQLite-like 속성 형식)
+ * @returns 생성된 pageId, MCP 불가 시 null
+ */
+export async function createDbPageViaMcp(
+  databaseId: string,
+  properties: Record<string, string>,
+): Promise<string | null> {
+  const result = await callTool('notion-create-pages', {
+    parent: { database_id: databaseId },
+    properties,
+  });
+  if (!result) return null;
+  const id = (result as Record<string, unknown>)['id'] as string | undefined;
+  return id ?? null;
+}
+
 /** 서버 시작 후 즉시 연결해 viewToolsAvailable을 미리 설정 */
 export async function initMcpClient(): Promise<void> {
   await getClient();

@@ -127,7 +127,7 @@ export function buildKnowledgeContext(
         sections.push('');
         usedTokens += trimTokens;
       }
-      break; // 이후 DB는 토큰 부족
+      // break 제거: 토큰 예산이 부족해도 다음 DB는 더 적은 항목으로 시도
     }
   }
 
