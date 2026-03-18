@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { MeetingEvent } from '@notion-ai/shared';
+import type { MeetingEvent, ParsedCommand } from '@notion-ai/shared';
 
 // ── 최대 동시 표시 토스트 수 ──────────────────────────────────────
 const MAX_ACTIVE = 3;
@@ -10,40 +10,65 @@ export interface OverlayToastEntry {
   addedAt: number;
 }
 
-interface OverlayState {
-  isVisible:    boolean;
-  isRecording:  boolean;
-  isPaused:     boolean;
-  elapsed:      number;
-  activeToasts: OverlayToastEntry[];
-  queuedToasts: OverlayToastEntry[];
-  notionUpdate: { status: 'ok' | 'error'; detail: string } | null;
+export interface CommandToastEntry {
+  id:           string;
+  command:      ParsedCommand;
+  originalText: string;
+  addedAt:      number;
+}
 
-  setVisible:      (v: boolean) => void;
-  setRecording:    (v: boolean) => void;
-  setIsPaused:     (v: boolean) => void;
-  setElapsed:      (v: number) => void;
-  addToast:        (event: MeetingEvent) => void;
-  resolveToast:    (id: string) => void;
-  expireToast:     (id: string) => void;
-  clearToasts:     () => void;
-  setNotionUpdate: (v: OverlayState['notionUpdate']) => void;
+interface OverlayState {
+  isVisible:      boolean;
+  isRecording:    boolean;
+  isPaused:       boolean;
+  elapsed:        number;
+  activeToasts:   OverlayToastEntry[];
+  queuedToasts:   OverlayToastEntry[];
+  commandToasts:  CommandToastEntry[];
+  notionUpdate:   { status: 'ok' | 'error'; detail: string } | null;
+
+  setVisible:       (v: boolean) => void;
+  setRecording:     (v: boolean) => void;
+  setIsPaused:      (v: boolean) => void;
+  setElapsed:       (v: number) => void;
+  addToast:         (event: MeetingEvent) => void;
+  resolveToast:     (id: string) => void;
+  expireToast:      (id: string) => void;
+  clearToasts:      () => void;
+  addCommandToast:  (entry: Omit<CommandToastEntry, 'id' | 'addedAt'>) => void;
+  resolveCommand:   (id: string) => void;
+  setNotionUpdate:  (v: OverlayState['notionUpdate']) => void;
 }
 
 export const useOverlayStore = create<OverlayState>((set) => ({
-  isVisible:    false,
-  isRecording:  false,
-  isPaused:     false,
-  elapsed:      0,
-  activeToasts: [],
-  queuedToasts: [],
-  notionUpdate: null,
+  isVisible:      false,
+  isRecording:    false,
+  isPaused:       false,
+  elapsed:        0,
+  activeToasts:   [],
+  queuedToasts:   [],
+  commandToasts:  [],
+  notionUpdate:   null,
 
   setVisible:      (v) => set({ isVisible: v }),
   setRecording:    (v) => set({ isRecording: v }),
   setIsPaused:     (v) => set({ isPaused: v }),
   setElapsed:      (v) => set({ elapsed: v }),
   setNotionUpdate: (v) => set({ notionUpdate: v }),
+
+  addCommandToast: ({ command, originalText }) =>
+    set((s) => {
+      const entry: CommandToastEntry = {
+        id:    `cmd-${Date.now()}`,
+        command,
+        originalText,
+        addedAt: Date.now(),
+      };
+      return { commandToasts: [...s.commandToasts, entry] };
+    }),
+
+  resolveCommand: (id) =>
+    set((s) => ({ commandToasts: s.commandToasts.filter((t) => t.id !== id) })),
 
   addToast: (event) =>
     set((s) => {

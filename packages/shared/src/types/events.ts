@@ -9,6 +9,44 @@ export type MeetingEventType =
   | 'REFERENCE'
   | 'NO_ACTION';
 
+// ── 음성 명령 타입 ────────────────────────────────────────────────
+
+export type CommandType =
+  | 'query_and_display'  // 조회 후 회의록에 정리
+  | 'move_items'         // 기존 항목 이동
+  | 'create_items'       // 새 항목 생성
+  | 'update_properties'  // 속성 변경
+  | 'summarize'          // 현황 요약
+  | 'navigate';          // 페이지 열기
+
+export interface FilterCondition {
+  prop:  string;
+  op:    'equals' | 'not_equals' | 'contains';
+  value: string;
+}
+
+export interface PropertyUpdate {
+  prop:  string;
+  value: string;
+}
+
+export interface ParsedCommand {
+  commandType:        CommandType;
+  targetDb?:          string;
+  filterConditions?:  FilterCondition[];
+  items?:             string[];
+  targetRelation?:    { prop: string; value: string };
+  updates?:           PropertyUpdate[];
+  scope?:             Record<string, string>;
+  displayFormat?:     'table' | 'list' | 'summary';
+  resetStatus?:       string;
+  defaultProperties?: Record<string, string>;
+  targetQuery?:       string;
+  confidence:         number;
+  ambiguous:          boolean;
+  ambiguityReason?:   string;
+}
+
 // ── 이벤트 상태 ───────────────────────────────────────────────────
 
 export type EventStatus = 'pending' | 'confirmed' | 'dismissed' | 'executing' | 'done' | 'error';

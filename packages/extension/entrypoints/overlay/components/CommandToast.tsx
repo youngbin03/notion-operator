@@ -1,0 +1,154 @@
+import { useEffect } from 'react';
+import type { CommandToastEntry } from '../overlayStore';
+import type { CommandType } from '@notion-ai/shared';
+
+// ── commandType 메타 ──────────────────────────────────────────────
+
+const COMMAND_META: Record<CommandType, {
+  label:      string;
+  color:      string;
+  autoExecute: boolean;
+  actionLabel?: string;
+}> = {
+  query_and_display: { label: '조회',   color: '#2270e0', autoExecute: true },
+  summarize:         { label: '요약',   color: '#448361', autoExecute: true },
+  move_items:        { label: '이동',   color: '#cb912f', autoExecute: false, actionLabel: '이동' },
+  create_items:      { label: '생성',   color: '#9065b0', autoExecute: false, actionLabel: '생성' },
+  update_properties: { label: '속성변경', color: '#d44c47', autoExecute: false, actionLabel: '변경' },
+  navigate:          { label: '열기',   color: '#6b7280', autoExecute: false, actionLabel: '이동' },
+};
+
+// ── 명령 요약 텍스트 ──────────────────────────────────────────────
+
+function getCommandSummary(entry: CommandToastEntry): { primary: string; secondary?: string } {
+  const { command } = entry;
+  const meta = COMMAND_META[command.commandType];
+
+  switch (command.commandType) {
+    case 'query_and_display':
+      return {
+        primary:   `${command.targetDb ?? '데이터'} 조회 및 정리`,
+        secondary: command.filterConditions?.map((f) => `${f.prop} ${f.op === 'not_equals' ? '≠' : '='} ${f.value}`).join(', '),
+      };
+    case 'move_items': {
+      const count = command.filterConditions?.length ?? 0;
+      return {
+        primary:   `${count > 0 ? '조건에 맞는 항목' : '항목'}을 ${command.targetRelation?.value ?? '대상'}으로 이동`,
+        secondary: command.resetStatus ? `상태 초기화: ${command.resetStatus}` : undefined,
+      };
+    }
+    case 'create_items': {
+      const n = command.items?.length ?? 0;
+      return {
+        primary:   `${command.targetDb ?? '백로그'}에 ${n}개 항목 생성`,
+        secondary: command.items?.slice(0, 2).join(', ') + (n > 2 ? ` 외 ${n - 2}개` : ''),
+      };
+    }
+    case 'update_properties':
+      return {
+        primary:   `항목 속성 변경`,
+        secondary: command.updates?.map((u) => `${u.prop}: ${u.value}`).join(', '),
+      };
+    case 'summarize': {
+      const scope = Object.values(command.scope ?? {}).join(', ') || '전체';
+      return { primary: `${scope} 현황 요약` };
+    }
+    case 'navigate':
+      return { primary: `'${command.targetQuery ?? '페이지'}' 열기` };
+    default:
+      return { primary: meta.label, secondary: entry.originalText.slice(0, 60) };
+  }
+}
+
+// ── CommandToast 컴포넌트 ────────────────────────────────────────
+
+interface Props {
+  toast:     CommandToastEntry;
+  onExecute: (id: string) => void;
+  onDismiss: (id: string) => void;
+}
+
+const AUTO_EXECUTE_DELAY_MS = 8_000;
+
+export function CommandToast({ toast, onExecute, onDismiss }: Props) {
+  const meta    = COMMAND_META[toast.command.commandType];
+  const summary = getCommandSummary(toast);
+
+  // autoExecute 타입은 8초 후 자동 닫힘 (읽기 전용이라 무조건 실행)
+  useEffect(() => {
+    if (!meta.autoExecute) return;
+    const t = setTimeout(() => onExecute(toast.id), AUTO_EXECUTE_DELAY_MS);
+    return () => clearTimeout(t);
+  }, [toast.id, meta.autoExecute, onExecute]);
+
+  return (
+    <div
+      className="flex flex-col gap-1.5 px-3 py-2.5 rounded-xl shadow-lg
+                 bg-white/95 border border-[#e9e9e7]"
+      style={{ backdropFilter: 'blur(8px)', minWidth: 220, maxWidth: 300 }}
+    >
+      {/* 헤더: 명령 타입 뱃지 */}
+      <div className="flex items-center gap-1.5">
+        <span
+          className="w-2 h-2 rounded-full shrink-0"
+          style={{ backgroundColor: meta.color }}
+        />
+        <span
+          className="text-[10px] font-semibold uppercase tracking-wide"
+          style={{ color: meta.color }}
+        >
+          명령 · {meta.label}
+        </span>
+        {meta.autoExecute && (
+          <span className="ml-auto text-[9px] text-[#9b9a97]">자동 실행</span>
+        )}
+      </div>
+
+      {/* 내용 */}
+      <p className="text-[12px] font-medium text-[#37352f] leading-snug line-clamp-2">
+        {summary.primary}
+      </p>
+      {summary.secondary && (
+        <p className="text-[11px] text-[#9b9a97] leading-snug line-clamp-1">{summary.secondary}</p>
+      )}
+
+      {/* 원문 */}
+      <p className="text-[10px] text-[#c7c5c0] leading-snug line-clamp-1 italic">
+        "{toast.originalText.slice(0, 60)}{toast.originalText.length > 60 ? '…' : ''}"
+      </p>
+
+      {/* 버튼 */}
+      <div className="flex gap-1.5 mt-0.5">
+        {meta.autoExecute ? (
+          <button
+            onClick={() => onDismiss(toast.id)}
+            className="flex-1 h-6 rounded-md text-[11px] font-medium
+                       text-[#9b9a97] hover:bg-[#f7f6f3] transition-colors
+                       border border-[#e9e9e7]"
+          >
+            취소
+          </button>
+        ) : (
+          <>
+            <button
+              onClick={() => onExecute(toast.id)}
+              className="flex-1 h-6 rounded-md text-[11px] font-medium
+                         text-white transition-colors"
+              style={{ backgroundColor: meta.color }}
+            >
+              {meta.actionLabel ?? '실행'}
+            </button>
+            <button
+              onClick={() => onDismiss(toast.id)}
+              className="flex-1 h-6 rounded-md text-[11px] font-medium
+                         text-[#37352f] hover:bg-[#f7f6f3] transition-colors
+                         border border-[#e9e9e7]"
+            >
+              취소
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

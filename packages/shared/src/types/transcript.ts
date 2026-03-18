@@ -29,11 +29,17 @@ export type WsErrorMessage = {
   message: string;
 };
 
-import type { MeetingEvent } from './events.js';
+import type { MeetingEvent, ParsedCommand } from './events.js';
 
 export type WsMeetingEventMessage = {
   type:  'meeting_event';
   event: MeetingEvent;
+};
+
+export type WsVoiceCommandMessage = {
+  type:         'voice_command';
+  command:      ParsedCommand;
+  originalText: string;
 };
 
 /** 큐 작업 완료/실패 시 서버 → 클라이언트 알림 */
@@ -63,6 +69,7 @@ export type WebSocketMessage =
   | WsStatusMessage
   | WsErrorMessage
   | WsMeetingEventMessage
+  | WsVoiceCommandMessage
   | WsNotionUpdateMessage
   | WsMeetingPageCreatedMessage
   | WsConfigUpdatedMessage;

@@ -97,7 +97,7 @@ function setupRecorderInTab() {
         const msg = JSON.parse(e.data) as {
           type: string; is_final?: boolean; speaker?: number;
           text?: string; timestamp?: number; confidence?: number;
-          event?: unknown; config?: unknown;
+          event?: unknown; config?: unknown; command?: unknown; originalText?: string;
           status?: string; action?: string; detail?: string;
           pageId?: string; pageUrl?: string;
         };
@@ -114,6 +114,12 @@ function setupRecorderInTab() {
           chrome.runtime.sendMessage({
             type: 'MEETING_EVENT',
             event: msg.event,
+          }).catch(() => {});
+        } else if (msg.type === 'voice_command' && msg.command) {
+          chrome.runtime.sendMessage({
+            type:         'VOICE_COMMAND',
+            command:      msg.command,
+            originalText: msg.originalText ?? '',
           }).catch(() => {});
         } else if (msg.type === 'notion_update') {
           chrome.runtime.sendMessage({

@@ -1,4 +1,10 @@
 import { classifyTranscript, type ClassifiedEvent } from '../ai/classifier.js';
+import { checkCommandKeyword } from '../ai/command-prefilter.js';
+import { detectCommand } from '../ai/command-detector.js';
+import { parseCommand } from '../ai/command-parser.js';
+import { buildKnowledgeContext } from '../ai/context-builder.js';
+import type { ProjectKnowledge } from '../notion/knowledge-loader.js';
+import type { ParsedCommand } from '@notion-ai/shared';
 
 // ── 상수 ─────────────────────────────────────────────────────────
 
@@ -22,6 +28,7 @@ export class TranscriptBuffer {
   private lastClassifiedText = '';
   private lastUpdateIndex    = 0;               // 마지막 업데이트 시 allSegments 길이
   private classifiedHashes   = new Set<string>();  // 중복 분류 방지용 해시
+  private commandDedupSet    = new Set<string>(); // 명령 중복 감지 방지
 
   private classifierTimer: ReturnType<typeof setInterval> | null = null;
   private updaterTimer:    ReturnType<typeof setInterval> | null = null;
@@ -29,6 +36,8 @@ export class TranscriptBuffer {
   constructor(
     private readonly onClassifiedEvent:  (event: ClassifiedEvent) => void,
     private readonly onPeriodicUpdate?:  (segments: BufferedSegment[]) => void,
+    private readonly onVoiceCommand?:    (cmd: ParsedCommand, rawText: string) => void,
+    private knowledge?:                  ProjectKnowledge,
   ) {
     // 5초마다 분류
     this.classifierTimer = setInterval(
@@ -45,6 +54,12 @@ export class TranscriptBuffer {
     }
   }
 
+  // ── knowledge 주입 (비동기 로드 후 호출) ───────────────────────
+
+  setKnowledge(knowledge: ProjectKnowledge): void {
+    this.knowledge = knowledge;
+  }
+
   // ── 세그먼트 추가 (final transcript only) ──────────────────────
 
   addSegment(text: string, speaker: number, timestamp: number): void {
@@ -57,6 +72,11 @@ export class TranscriptBuffer {
 
     // 업데이트용: 세션 전체 누적
     this.allSegments.push(seg);
+
+    // ── 명령 감지: 실시간 per-segment ────────────────────────────
+    if (this.onVoiceCommand && checkCommandKeyword(text, this.knowledge)) {
+      this.runCommandDetection(text).catch(console.error);
+    }
   }
 
   // ── 최근 세그먼트 반환 (마지막 업데이트 이후) ────────────────────
@@ -67,6 +87,45 @@ export class TranscriptBuffer {
 
   markUpdated(): void {
     this.lastUpdateIndex = this.allSegments.length;
+  }
+
+  // ── 명령 감지 → 파싱 파이프라인 ─────────────────────────────────
+
+  private async runCommandDetection(text: string): Promise<void> {
+    // 60초 내 동일 텍스트 중복 처리 방지
+    const dedupKey = text.trim().slice(0, 80);
+    if (this.commandDedupSet.has(dedupKey)) return;
+    this.commandDedupSet.add(dedupKey);
+    setTimeout(() => this.commandDedupSet.delete(dedupKey), 60_000);
+
+    const recentContext = this.segments
+      .slice(-3, -1)
+      .map((s) => `[S${s.speaker}] ${s.text}`)
+      .join(' ');
+
+    console.log(`[buffer] command prefilter pass: "${text.slice(0, 50)}..."`);
+
+    const detection = await detectCommand({
+      text,
+      recentContext,
+      hasKnowledge: !!this.knowledge,
+    });
+
+    if (!detection.isCommand || detection.confidence < 0.85) {
+      console.log(`[buffer] not a command (${detection.confidence.toFixed(2)}), fallback to classifier`);
+      return; // classifier가 별도 타이머로 처리
+    }
+
+    console.log(`[buffer] voice command detected (${detection.confidence.toFixed(2)}): "${text.slice(0, 50)}"`);
+
+    const knowledgeContext = this.knowledge
+      ? buildKnowledgeContext(this.knowledge)
+      : '';
+
+    const parsed = await parseCommand({ text, knowledgeContext });
+    console.log(`[buffer] command parsed: ${parsed.commandType} (confidence=${parsed.confidence.toFixed(2)})`);
+
+    this.onVoiceCommand!(parsed, text);
   }
 
   // ── 분류 실행 ────────────────────────────────────────────────────

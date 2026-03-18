@@ -2,16 +2,17 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useOverlayStore } from './overlayStore';
 import { RecordingBar } from './components/RecordingBar';
 import { OverlayToastStack } from './components/OverlayToastStack';
-import type { MeetingEvent } from '@notion-ai/shared';
+import { CommandToast } from './components/CommandToast';
+import type { MeetingEvent, ParsedCommand } from '@notion-ai/shared';
 import type { BarPos } from './components/RecordingBar';
 
 const SERVER_URL = 'http://localhost:3000';
 
 export default function App() {
   const {
-    isRecording, isPaused, elapsed, activeToasts, queuedToasts, notionUpdate,
+    isRecording, isPaused, elapsed, activeToasts, queuedToasts, commandToasts, notionUpdate,
     setRecording, setIsPaused, setElapsed, setVisible,
-    addToast, resolveToast, setNotionUpdate,
+    addToast, resolveToast, addCommandToast, resolveCommand, setNotionUpdate,
   } = useOverlayStore();
 
   const [barPos, setBarPos] = useState<BarPos>({ bottom: 24, right: 24 });
@@ -53,12 +54,14 @@ export default function App() {
   // ── background 메시지 수신 ────────────────────────────────────
   useEffect(() => {
     const handler = (msg: {
-      type:     string;
-      event?:   MeetingEvent;
-      status?:  'ok' | 'error';
-      action?:  string;
-      detail?:  string;
-      error?:   string;
+      type:          string;
+      event?:        MeetingEvent;
+      command?:      ParsedCommand;
+      originalText?: string;
+      status?:       'ok' | 'error';
+      action?:       string;
+      detail?:       string;
+      error?:        string;
     }) => {
       switch (msg.type) {
         case 'RECORDING_STARTED':
@@ -91,6 +94,13 @@ export default function App() {
         case 'MEETING_EVENT':
           if (msg.event) {
             addToast(msg.event);
+            setVisible(true);
+          }
+          break;
+
+        case 'VOICE_COMMAND':
+          if (msg.command) {
+            addCommandToast({ command: msg.command, originalText: msg.originalText ?? '' });
             setVisible(true);
           }
           break;
@@ -176,12 +186,46 @@ export default function App() {
     chrome.runtime.sendMessage({ type: 'OPEN_SIDEPANEL' }).catch(() => {});
   }, []);
 
+  // ── 명령 토스트 실행 ─────────────────────────────────────────
+  const handleCommandExecute = useCallback((id: string) => {
+    // 현재는 resolve(닫기)만 — 실제 실행은 향후 API 연동
+    resolveCommand(id);
+  }, [resolveCommand]);
+
+  const handleCommandDismiss = useCallback((id: string) => {
+    resolveCommand(id);
+  }, [resolveCommand]);
+
   // 표시할 것이 없으면 렌더링 생략
-  const hasContent = isRecording || activeToasts.length > 0;
+  const hasContent = isRecording || activeToasts.length > 0 || commandToasts.length > 0;
   if (!hasContent) return null;
 
   return (
     <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none' }}>
+      {/* 명령 토스트 — RecordingBar 위에 표시 */}
+      {commandToasts.length > 0 && (
+        <div
+          style={{
+            position:  'fixed',
+            bottom:    barPos.bottom + 64,
+            right:     barPos.right,
+            display:   'flex',
+            flexDirection: 'column',
+            gap:       8,
+            pointerEvents: 'auto',
+            zIndex:    2147483645,
+          }}
+        >
+          {commandToasts.slice(-2).map((t) => (
+            <CommandToast
+              key={t.id}
+              toast={t}
+              onExecute={handleCommandExecute}
+              onDismiss={handleCommandDismiss}
+            />
+          ))}
+        </div>
+      )}
       <OverlayToastStack
         barPos={barPos}
         onAccept={handleToastAccept}

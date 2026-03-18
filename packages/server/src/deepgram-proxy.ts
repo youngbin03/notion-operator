@@ -137,6 +137,7 @@ export function createDeepgramProxy(port: number): WebSocketServer {
     const buffer = new TranscriptBuffer(
       // ① 분류 이벤트 → 클라이언트 전달 + 큐 enqueue (actionable 이벤트)
       (event: ClassifiedEvent) => {
+
         const meetingEvent = {
           id:            randomUUID(),
           type:          event.type,
@@ -194,6 +195,15 @@ export function createDeepgramProxy(port: number): WebSocketServer {
           section:   '📋 업데이트',
         });
         console.log(`[proxy] queued meeting update (session=${sessionId})`);
+      },
+
+      // ③ 음성 명령 감지 → 클라이언트 전달
+      (cmd, originalText) => {
+        const msg: WebSocketMessage = { type: 'voice_command', command: cmd, originalText };
+        if (client.readyState === WebSocket.OPEN) {
+          client.send(JSON.stringify(msg));
+        }
+        console.log(`[proxy] voice_command sent: ${cmd.commandType} (session=${sessionId})`);
       },
     );
 
@@ -337,6 +347,7 @@ export function createDeepgramProxy(port: number): WebSocketServer {
             .then((knowledge) => {
               pageKnowledge = knowledge;
               pageSnapshot  = knowledgeToSnapshot(knowledge);
+              buffer.setKnowledge(knowledge); // 명령 감지에 knowledge 주입
               console.log(
                 `[proxy] knowledge ready: ${knowledge.databases.length}개 DB, ` +
                 `${knowledge.teamMembers.length}명 팀원 (session=${sessionId})`,
