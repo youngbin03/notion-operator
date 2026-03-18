@@ -8,6 +8,7 @@ import workspace from './routes/workspace.js';
 import events from './routes/events.js';
 import { authMiddleware } from './middleware/auth.js';
 import { startNotionWorker } from './services/queue/worker.js';
+import { closeMcpClient } from './services/notion/mcp-client.js';
 
 const app = new Hono();
 
@@ -43,3 +44,7 @@ startNotionWorker();
 serve({ fetch: app.fetch, port });
 
 console.log(`Server running on http://localhost:${port}`);
+
+// 프로세스 종료 시 MCP 연결 정리
+process.on('SIGINT',  () => { closeMcpClient().finally(() => process.exit(0)); });
+process.on('SIGTERM', () => { closeMcpClient().finally(() => process.exit(0)); });

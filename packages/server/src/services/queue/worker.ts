@@ -3,6 +3,7 @@ import { redisConnection, notifySession, type NotionJobData } from './notionQueu
 import { appendBlocks } from '../notion/pages.js';
 import { createDataSourceItem, updateDatabaseItem } from '../notion/databases.js';
 import { notionFetch } from '../notion/client.js';
+import { createView, updateView } from '../notion/mcp-client.js';
 
 // ── 마크다운 → Notion 블록 변환 ──────────────────────────────────
 //
@@ -106,6 +107,37 @@ export function startNotionWorker(): void {
           await updateDatabaseItem(pageId, properties);
           return { pageId };
         }
+
+        // ── MCP 기반 뷰 작업 ─────────────────────────────────────
+        // MCP 연결 실패 시 null 반환 → 정상 완료 처리 (non-critical)
+
+        case 'create-view': {
+          const { databaseId, layout, group_by, calendar_by, name } = data;
+          const result = await createView(databaseId, {
+            layout,
+            ...(group_by    ? { group_by }    : {}),
+            ...(calendar_by ? { calendar_by } : {}),
+            ...(name        ? { name }        : {}),
+          });
+          if (!result) {
+            console.warn(`[worker] create-view skipped: MCP unavailable (db=${databaseId})`);
+          }
+          return { databaseId, viewCreated: !!result };
+        }
+
+        case 'update-view': {
+          const { viewId, name, group_by, calendar_by, display_properties } = data;
+          const result = await updateView(viewId, {
+            ...(name               ? { name }               : {}),
+            ...(group_by           ? { group_by }           : {}),
+            ...(calendar_by        ? { calendar_by }        : {}),
+            ...(display_properties ? { display_properties } : {}),
+          });
+          if (!result) {
+            console.warn(`[worker] update-view skipped: MCP unavailable (viewId=${viewId})`);
+          }
+          return { viewId, updated: !!result };
+        }
       }
     },
     {
@@ -122,6 +154,8 @@ export function startNotionWorker(): void {
       'update-page':    '회의록 업데이트됨',
       'create-db-item': 'DB 항목 추가됨',
       'update-db-item': 'DB 항목 수정됨',
+      'create-view':    '뷰 생성됨',
+      'update-view':    '뷰 업데이트됨',
     };
     notifySession(sessionId, {
       type:   'notion_update',

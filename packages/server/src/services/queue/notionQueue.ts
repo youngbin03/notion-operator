@@ -38,11 +38,36 @@ export interface UpdateDbItemJobData {
   properties: Record<string, unknown>;
 }
 
+export interface CreateViewJobData {
+  type: 'create-view';
+  sessionId: string;
+  /** Notion DB ID (또는 data_source_id) */
+  databaseId: string;
+  layout: 'board' | 'calendar' | 'timeline' | 'table' | 'list' | 'gallery';
+  /** 그룹 기준 속성명 (board → 상태 속성) */
+  group_by?: string;
+  /** 캘린더 기준 속성명 (calendar → 날짜 속성) */
+  calendar_by?: string;
+  name?: string;
+}
+
+export interface UpdateViewJobData {
+  type: 'update-view';
+  sessionId: string;
+  viewId: string;
+  name?: string;
+  group_by?: string;
+  calendar_by?: string;
+  display_properties?: string[];
+}
+
 export type NotionJobData =
   | CreatePageJobData
   | UpdatePageJobData
   | CreateDbItemJobData
-  | UpdateDbItemJobData;
+  | UpdateDbItemJobData
+  | CreateViewJobData
+  | UpdateViewJobData;
 
 // ── 큐 인스턴스 ───────────────────────────────────────────────────
 
@@ -59,10 +84,12 @@ export const notionQueue = new Queue<NotionJobData>('notion-updates', {
 // ── 우선순위 (낮을수록 높음) ──────────────────────────────────────
 
 export const JOB_PRIORITY: Record<NotionJobData['type'], number> = {
-  'create-page':    1,
-  'update-page':    5,
-  'create-db-item': 10,
-  'update-db-item': 15,
+  'create-page':    1,   // 가장 높은 우선순위: 회의록 페이지 생성
+  'update-page':    5,   // 회의록 업데이트
+  'create-db-item': 10,  // DB 레코드 생성
+  'update-db-item': 15,  // DB 레코드 수정
+  'create-view':    20,  // 뷰 생성 (MCP) — 낮은 우선순위, non-critical
+  'update-view':    25,  // 뷰 수정 (MCP) — 가장 낮은 우선순위
 };
 
 // ── 세션 레지스트리 (sessionId → WS 발송 함수) ───────────────────
@@ -90,7 +117,11 @@ export function notifySession(sessionId: string, msg: unknown): void {
 // ── 편의 함수: 큐에 작업 추가 ─────────────────────────────────────
 
 export async function enqueue(data: NotionJobData): Promise<void> {
+  // 뷰 관련 job은 MCP 연결 실패를 감안해 재시도 없이 1회만 시도
+  const viewJob = data.type === 'create-view' || data.type === 'update-view';
+
   await notionQueue.add(data.type as any, data, {  // eslint-disable-line @typescript-eslint/no-explicit-any
     priority: JOB_PRIORITY[data.type],
+    ...(viewJob ? { attempts: 1 } : {}),
   });
 }
