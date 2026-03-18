@@ -95,20 +95,20 @@ const TOOLS: Anthropic.Tool[] = [
   },
   {
     name: 'add_action_item',
-    description: 'Notion 액션 아이템 데이터베이스에 새 항목을 등록한다.',
+    description: 'Notion 액션 아이템 데이터베이스에 새 항목을 등록한다. title만 필수이며, 나머지는 회의에서 명시된 경우에만 설정한다.',
     input_schema: {
       type: 'object',
       properties: {
-        title: { type: 'string', description: '액션 아이템 내용' },
-        assignee: { type: 'string', description: '담당자 이름' },
-        due_date: { type: 'string', description: '마감일 (YYYY-MM-DD)' },
+        title:    { type: 'string', description: '액션 아이템 내용 (필수)' },
+        assignee: { type: 'string', description: '담당자 이름. 회의에서 명시되지 않았으면 생략.' },
+        due_date: { type: 'string', description: '마감일 YYYY-MM-DD. 회의에서 명시되지 않았으면 생략.' },
         priority: {
           type: 'string',
           enum: ['high', 'medium', 'low'],
-          description: '우선순위',
+          description: '우선순위. 회의에서 명시되지 않았으면 생략.',
         },
       },
-      required: ['title', 'assignee', 'due_date', 'priority'],
+      required: ['title'],
     },
   },
 ];
@@ -205,8 +205,14 @@ ${features.join('\n')}
 **도구 호출 규칙:**
 1. 회의가 시작되면 반드시 create_meeting_note를 호출하여 전체 회의를 구조화
 2. 진행 상황이 보고된 작업은 update_kanban_status로 상태 업데이트
-3. 마감일과 담당자가 명시된 업무는 add_action_item으로 등록
-4. 하나의 전사에서 여러 tool을 순서대로 호출할 수 있음${snapshotContext}`;
+3. 언급된 업무는 add_action_item으로 등록 (담당자·마감일·우선순위가 없어도 title만으로 즉시 생성)
+4. 하나의 전사에서 여러 tool을 순서대로 호출할 수 있음
+
+**항목 생성 규칙 (절대 위반 금지):**
+- title은 반드시 포함
+- assignee, due_date, priority는 회의 대화에서 명시된 경우에만 설정; 언급되지 않았으면 필드 자체를 생략
+- 추측하여 채우지 마라 — "아마 담당자가 X일 것이다"라도 설정하지 않음
+- 회의를 끊는 확인 질문 금지 — 정보가 부족해도 즉시 실행${snapshotContext}`;
 }
 
 // ── processTranscript: 실제 Notion 실행 포함 ────────────────────

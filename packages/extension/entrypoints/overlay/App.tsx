@@ -12,7 +12,7 @@ export default function App() {
   const {
     isRecording, isPaused, elapsed, activeToasts, queuedToasts, commandToasts, notionUpdate,
     setRecording, setIsPaused, setElapsed, setVisible,
-    addToast, resolveToast, addCommandToast, resolveCommand, setNotionUpdate,
+    addToast, resolveToast, addCommandToast, updateCommandToast, resolveCommand, setNotionUpdate,
   } = useOverlayStore();
 
   const [barPos, setBarPos] = useState<BarPos>({ bottom: 24, right: 24 });
@@ -57,11 +57,14 @@ export default function App() {
       type:          string;
       event?:        MeetingEvent;
       command?:      ParsedCommand;
+      commandId?:    string;
       originalText?: string;
       status?:       'ok' | 'error';
       action?:       string;
       detail?:       string;
       error?:        string;
+      ok?:           boolean;
+      summary?:      string;
     }) => {
       switch (msg.type) {
         case 'RECORDING_STARTED':
@@ -99,8 +102,8 @@ export default function App() {
           break;
 
         case 'VOICE_COMMAND':
-          if (msg.command) {
-            addCommandToast({ command: msg.command, originalText: msg.originalText ?? '' });
+          if (msg.command && msg.commandId) {
+            addCommandToast({ commandId: msg.commandId, command: msg.command, originalText: msg.originalText ?? '' });
             setVisible(true);
           }
           break;
@@ -112,6 +115,17 @@ export default function App() {
             notionUpdateTimer.current = setTimeout(() => setNotionUpdate(null), 3000);
           }
           break;
+
+        case 'COMMAND_RESULT': {
+          if (msg.commandId) {
+            updateCommandToast(
+              msg.commandId,
+              msg.ok ? 'success' : 'error',
+              msg.summary ?? msg.error,
+            );
+          }
+          break;
+        }
       }
     };
 
@@ -188,9 +202,16 @@ export default function App() {
 
   // ── 명령 토스트 실행 ─────────────────────────────────────────
   const handleCommandExecute = useCallback((id: string) => {
-    // 현재는 resolve(닫기)만 — 실제 실행은 향후 API 연동
-    resolveCommand(id);
-  }, [resolveCommand]);
+    const entry = useOverlayStore.getState().commandToasts.find((t) => t.id === id);
+    if (entry) {
+      updateCommandToast(entry.commandId, 'executing');
+      chrome.runtime.sendMessage({
+        type:      'EXECUTE_COMMAND',
+        commandId: entry.commandId,
+        command:   entry.command,
+      }).catch(console.error);
+    }
+  }, [updateCommandToast]);
 
   const handleCommandDismiss = useCallback((id: string) => {
     resolveCommand(id);

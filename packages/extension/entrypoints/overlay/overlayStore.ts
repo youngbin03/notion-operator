@@ -10,11 +10,16 @@ export interface OverlayToastEntry {
   addedAt: number;
 }
 
+export type CommandToastStatus = 'pending' | 'executing' | 'success' | 'error';
+
 export interface CommandToastEntry {
-  id:           string;
-  command:      ParsedCommand;
-  originalText: string;
-  addedAt:      number;
+  id:            string;
+  commandId:     string;
+  command:       ParsedCommand;
+  originalText:  string;
+  addedAt:       number;
+  status:        CommandToastStatus;
+  resultSummary?: string;
 }
 
 interface OverlayState {
@@ -35,9 +40,10 @@ interface OverlayState {
   resolveToast:     (id: string) => void;
   expireToast:      (id: string) => void;
   clearToasts:      () => void;
-  addCommandToast:  (entry: Omit<CommandToastEntry, 'id' | 'addedAt'>) => void;
-  resolveCommand:   (id: string) => void;
-  setNotionUpdate:  (v: OverlayState['notionUpdate']) => void;
+  addCommandToast:    (entry: Omit<CommandToastEntry, 'id' | 'addedAt' | 'status'>) => void;
+  updateCommandToast: (commandId: string, status: CommandToastStatus, resultSummary?: string) => void;
+  resolveCommand:     (id: string) => void;
+  setNotionUpdate:    (v: OverlayState['notionUpdate']) => void;
 }
 
 export const useOverlayStore = create<OverlayState>((set) => ({
@@ -56,16 +62,27 @@ export const useOverlayStore = create<OverlayState>((set) => ({
   setElapsed:      (v) => set({ elapsed: v }),
   setNotionUpdate: (v) => set({ notionUpdate: v }),
 
-  addCommandToast: ({ command, originalText }) =>
+  addCommandToast: ({ commandId, command, originalText }) =>
     set((s) => {
       const entry: CommandToastEntry = {
-        id:    `cmd-${Date.now()}`,
+        id:          `cmd-${Date.now()}`,
+        commandId,
         command,
         originalText,
-        addedAt: Date.now(),
+        addedAt:     Date.now(),
+        status:      'pending',
       };
       return { commandToasts: [...s.commandToasts, entry] };
     }),
+
+  updateCommandToast: (commandId, status, resultSummary) =>
+    set((s) => ({
+      commandToasts: s.commandToasts.map((t) =>
+        t.commandId === commandId
+          ? { ...t, status, ...(resultSummary ? { resultSummary } : {}) }
+          : t,
+      ),
+    })),
 
   resolveCommand: (id) =>
     set((s) => ({ commandToasts: s.commandToasts.filter((t) => t.id !== id) })),

@@ -30,6 +30,11 @@ export interface PropertyUpdate {
   value: string;
 }
 
+export interface CommandTarget {
+  filter?: { prop: string; value: string };
+  db?:     string;
+}
+
 export interface ParsedCommand {
   commandType:        CommandType;
   targetDb?:          string;
@@ -37,7 +42,9 @@ export interface ParsedCommand {
   items?:             string[];
   targetRelation?:    { prop: string; value: string };
   updates?:           PropertyUpdate[];
+  targets?:           CommandTarget[];
   scope?:             Record<string, string>;
+  groupBy?:           string;
   displayFormat?:     'table' | 'list' | 'summary';
   resetStatus?:       string;
   defaultProperties?: Record<string, string>;

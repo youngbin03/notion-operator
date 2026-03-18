@@ -1,7 +1,7 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import { randomUUID } from 'crypto';
 import Anthropic from '@anthropic-ai/sdk';
-import type { WebSocketMessage } from '@notion-ai/shared';
+import type { WebSocketMessage, WsCommandResultMessage } from '@notion-ai/shared';
 import type { SavedWorkspaceConfig } from '@notion-ai/shared';
 import { TranscriptBuffer, type BufferedSegment } from './services/transcription/buffer.js';
 import { postprocessTranscript } from './services/transcription/postprocess.js';
@@ -13,6 +13,8 @@ import { MeetingEventType } from './services/ai/classifier.js';
 import { loadConfig, patchConfig } from './services/config.js';
 import { takePageSnapshot, type PageSnapshot } from './services/notion/page-snapshot.js';
 import { loadProjectKnowledge, knowledgeToSnapshot, type ProjectKnowledge } from './services/notion/knowledge-loader.js';
+import { KnowledgeExecutor } from './services/ai/knowledge-executor.js';
+import type { ParsedCommand } from '@notion-ai/shared';
 
 // ── Deepgram URL ──────────────────────────────────────────────────
 
@@ -197,13 +199,44 @@ export function createDeepgramProxy(port: number): WebSocketServer {
         console.log(`[proxy] queued meeting update (session=${sessionId})`);
       },
 
-      // ③ 음성 명령 감지 → 클라이언트 전달
+      // ③ 음성 명령 감지
       (cmd, originalText) => {
-        const msg: WebSocketMessage = { type: 'voice_command', command: cmd, originalText };
-        if (client.readyState === WebSocket.OPEN) {
-          client.send(JSON.stringify(msg));
+        const commandId = randomUUID();
+        const isAutoExec =
+          cmd.commandType === 'query_and_display' ||
+          cmd.commandType === 'summarize';
+
+        if (isAutoExec && pageKnowledge && meetingPageId) {
+          // read-only 명령 → 서버 즉시 실행 (클라이언트 확인 불필요)
+          console.log(`[proxy] auto-executing: ${cmd.commandType} (session=${sessionId})`);
+          const executor = new KnowledgeExecutor(pageKnowledge, meetingPageId);
+          executor.execute(cmd).then((result) => {
+            const resultMsg: WsCommandResultMessage = {
+              type:        'command_result',
+              commandId,
+              ok:          result.ok,
+              commandType: result.commandType,
+              summary:     result.summary,
+            };
+            if (result.detail) resultMsg.detail = result.detail;
+            if (result.error)  resultMsg.error  = result.error;
+            if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(resultMsg));
+            console.log(`[proxy] auto-exec result: ${cmd.commandType} ok=${result.ok} (session=${sessionId})`);
+          }).catch((err) => {
+            const errMsg: WsCommandResultMessage = {
+              type: 'command_result', commandId, ok: false,
+              commandType: cmd.commandType, summary: '자동 실행 실패', error: String(err),
+            };
+            if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(errMsg));
+          });
+        } else {
+          // write 명령 or knowledge 미로드 → 클라이언트 토스트로 확인
+          const msg: WebSocketMessage = {
+            type: 'voice_command', commandId, command: cmd, originalText,
+          };
+          if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(msg));
+          console.log(`[proxy] voice_command sent: ${cmd.commandType} (session=${sessionId})`);
         }
-        console.log(`[proxy] voice_command sent: ${cmd.commandType} (session=${sessionId})`);
       },
     );
 
@@ -290,9 +323,47 @@ export function createDeepgramProxy(port: number): WebSocketServer {
       // 텍스트: 제어 메시지
       try {
         const msg = JSON.parse(data.toString()) as {
-          type: string;
-          config?: SavedWorkspaceConfig;
+          type:       string;
+          config?:    SavedWorkspaceConfig;
+          command?:   ParsedCommand;
+          commandId?: string;
         };
+
+        // ── 음성 명령 실행 요청 (클라이언트에서 [실행] 클릭) ──────
+        if (msg.type === 'command_execute' && msg.command) {
+          const commandId = msg.commandId ?? randomUUID();
+
+          if (!meetingPageId || !pageKnowledge) {
+            const errMsg: WsCommandResultMessage = {
+              type: 'command_result', commandId, ok: false,
+              commandType: msg.command.commandType,
+              summary: '회의록 또는 워크스페이스 정보가 아직 준비되지 않았습니다.',
+              error: 'meeting page or knowledge not ready',
+            };
+            if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(errMsg));
+            return;
+          }
+
+          const executor = new KnowledgeExecutor(pageKnowledge, meetingPageId);
+          executor.execute(msg.command).then((result) => {
+            const resultMsg: WsCommandResultMessage = {
+              type: 'command_result', commandId,
+              ok: result.ok, commandType: result.commandType, summary: result.summary,
+            };
+            if (result.detail) resultMsg.detail = result.detail;
+            if (result.error)  resultMsg.error  = result.error;
+            if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(resultMsg));
+            console.log(`[proxy] command_execute result: ${result.commandType} ok=${result.ok} (session=${sessionId})`);
+          }).catch((err) => {
+            const errMsg: WsCommandResultMessage = {
+              type: 'command_result', commandId, ok: false,
+              commandType: msg.command!.commandType,
+              summary: '명령 실행 실패', error: String(err),
+            };
+            if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(errMsg));
+          });
+          return;
+        }
 
         if (msg.type === 'workspace_config' && msg.config) {
           workspaceConfig = msg.config;

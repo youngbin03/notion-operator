@@ -98,8 +98,10 @@ function setupRecorderInTab() {
           type: string; is_final?: boolean; speaker?: number;
           text?: string; timestamp?: number; confidence?: number;
           event?: unknown; config?: unknown; command?: unknown; originalText?: string;
+          commandId?: string;
           status?: string; action?: string; detail?: string;
           pageId?: string; pageUrl?: string;
+          ok?: boolean; commandType?: string; summary?: string; error?: string;
         };
         if (msg.type === 'transcript' && msg.text) {
           chrome.runtime.sendMessage({
@@ -118,8 +120,18 @@ function setupRecorderInTab() {
         } else if (msg.type === 'voice_command' && msg.command) {
           chrome.runtime.sendMessage({
             type:         'VOICE_COMMAND',
+            commandId:    msg.commandId,
             command:      msg.command,
             originalText: msg.originalText ?? '',
+          }).catch(() => {});
+        } else if (msg.type === 'command_result') {
+          chrome.runtime.sendMessage({
+            type:        'COMMAND_RESULT',
+            commandId:   (msg as { commandId?: string }).commandId,
+            ok:          msg.ok ?? false,
+            commandType: msg.commandType,
+            summary:     msg.summary,
+            error:       msg.error,
           }).catch(() => {});
         } else if (msg.type === 'notion_update') {
           chrome.runtime.sendMessage({
@@ -165,10 +177,17 @@ function setupRecorderInTab() {
   }
 
   chrome.runtime.onMessage.addListener((
-    msg: { type: string; workspaceConfig?: unknown },
+    msg: { type: string; workspaceConfig?: unknown; command?: unknown; commandId?: string },
     _s: chrome.runtime.MessageSender,
     reply: (r: { ok: boolean; error?: string }) => void,
   ) => {
+    if (msg.type === 'EXECUTE_COMMAND' && msg.command) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'command_execute', commandId: msg.commandId, command: msg.command }));
+      }
+      reply({ ok: true });
+      return;
+    }
     if (msg.type === 'START_RECORDING') {
       startRecording(msg.workspaceConfig)
         .then(() => reply({ ok: true }))
@@ -343,6 +362,37 @@ export default defineBackground(() => {
           // relay하면 sidepanel이 2번 수신 → relay 제거
           sendResponse({ ok: true });
           break;
+
+        case 'EXECUTE_COMMAND': {
+          // overlay → tab의 injected recorder → WS 서버
+          const tabId = message.tabId ?? senderTabId;
+          if (tabId) sendToTab(tabId, { type: 'EXECUTE_COMMAND', commandId: message.commandId, command: message.command });
+          sendResponse({ ok: true });
+          break;
+        }
+
+        case 'COMMAND_RESULT': {
+          // tab injected recorder → overlay + sidepanel
+          const tabId = message.tabId ?? senderTabId;
+          if (tabId) sendToTab(tabId, {
+            type:        'COMMAND_RESULT',
+            commandId:   message.commandId,
+            ok:          message.ok,
+            commandType: message.commandType,
+            summary:     message.summary,
+            error:       message.error,
+          });
+          chrome.runtime.sendMessage({
+            type:        'COMMAND_RESULT',
+            commandId:   message.commandId,
+            ok:          message.ok,
+            commandType: message.commandType,
+            summary:     message.summary,
+            error:       message.error,
+          }).catch(() => {});
+          sendResponse({ ok: true });
+          break;
+        }
 
         case 'MEETING_EVENT': {
           // Side Panel 릴레이

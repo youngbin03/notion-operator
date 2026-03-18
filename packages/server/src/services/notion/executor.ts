@@ -224,57 +224,65 @@ function buildKanbanProperties(
 }
 
 function buildActionItemProperties(
-  title: string,
-  assignee: string,
-  dueDate: string,
-  priority: string,
-  schema?: DbSchema,
+  title:    string,
+  assignee: string | undefined,
+  dueDate:  string | undefined,
+  priority: string | undefined,
+  schema?:  DbSchema,
 ): Record<string, unknown> {
-  const titleField  = schema?.titleProp ?? '작업';
-  const dateField   = schema?.dateProp  ?? '마감일';
+  const titleField = schema?.titleProp ?? '작업';
 
-  const statusField = schema?.statusProp ?? { name: '상태', valueType: 'status' as const, options: [] };
-  // 기본 상태: 스키마 첫 번째 옵션 우선 (하드코딩 금지)
-  const defaultStatusName = statusField.options?.[0] ?? 'Not started';
-  const statusValue = statusField.valueType === 'status'
-    ? { status: { name: defaultStatusName } }
-    : { select: { name: defaultStatusName } };
+  // title만 항상 포함
+  const props: Record<string, unknown> = {
+    [titleField]: { title: [{ text: { content: title } }] },
+  };
 
-  // 우선순위 처리: matchOption으로 fuzzy 매칭
-  const priorityField   = schema?.priorityProp ?? (schema ? null : '우선순위');
-  const priorityOptions = schema?.priorityOptions;
-  let resolvedPriority: string | null = null;
-  if (priorityField && priority) {
-    if (priorityOptions?.length) {
-      resolvedPriority = matchOption(priority, priorityOptions);
-      if (resolvedPriority === null) {
-        console.warn(`[executor] option match failed: input="${priority}", available=[${priorityOptions.join(', ')}]`);
-      }
-    } else {
-      // 옵션 목록 없으면 원본 그대로 (영문 priority enum 값)
-      resolvedPriority = priority;
+  // status: 스키마에 옵션이 있을 때만 포함 (추측 금지)
+  const statusField = schema?.statusProp;
+  if (statusField?.options?.length) {
+    const defaultStatusName = statusField.options[0]!;
+    const statusValue = statusField.valueType === 'status'
+      ? { status: { name: defaultStatusName } }
+      : { select: { name: defaultStatusName } };
+    props[statusField.name] = statusValue;
+  }
+
+  // 마감일: 명시된 경우에만
+  if (dueDate) {
+    const dateField = schema?.dateProp ?? '마감일';
+    props[dateField] = { date: { start: dueDate } };
+  }
+
+  // 담당자: 명시된 경우에만
+  if (assignee) {
+    if (!schema) {
+      props['담당자'] = { rich_text: [{ text: { content: assignee } }] };
+    } else if (schema.assigneeProp?.valueType === 'rich_text') {
+      props[schema.assigneeProp.name] = { rich_text: [{ text: { content: assignee } }] };
     }
   }
 
-  console.log(`[executor] action item props: title="${titleField}", date="${dateField}", status="${statusField.name}"(${statusField.valueType}), priority="${resolvedPriority ?? '-'}", schema=${schema ? 'yes' : 'no'}`);
-
-  const props: Record<string, unknown> = {
-    [titleField]:       { title: [{ text: { content: title } }] },
-    [dateField]:        { date: dueDate ? { start: dueDate } : null },
-    [statusField.name]: statusValue,
-  };
-
-  // 담당자: 스키마 없음 → Korean fallback, rich_text만 지원 (people은 user ID 필요)
-  if (!schema) {
-    props['담당자'] = { rich_text: [{ text: { content: assignee } }] };
-  } else if (schema.assigneeProp?.valueType === 'rich_text') {
-    props[schema.assigneeProp.name] = { rich_text: [{ text: { content: assignee } }] };
+  // 우선순위: 명시된 경우에만
+  if (priority) {
+    const priorityField   = schema?.priorityProp ?? (schema ? null : '우선순위');
+    const priorityOptions = schema?.priorityOptions;
+    let resolvedPriority: string | null = null;
+    if (priorityField) {
+      if (priorityOptions?.length) {
+        resolvedPriority = matchOption(priority, priorityOptions);
+        if (resolvedPriority === null) {
+          console.warn(`[executor] option match failed: input="${priority}", available=[${priorityOptions.join(', ')}]`);
+        }
+      } else {
+        resolvedPriority = priority;
+      }
+      if (priorityField && resolvedPriority !== null) {
+        props[priorityField] = { select: { name: resolvedPriority } };
+      }
+    }
   }
 
-  if (priorityField && resolvedPriority !== null) {
-    props[priorityField] = { select: { name: resolvedPriority } };
-  }
-
+  console.log(`[executor] action item props: title="${titleField}", schema=${schema ? 'yes' : 'no'}, keys=[${Object.keys(props).join(', ')}]`);
   return props;
 }
 

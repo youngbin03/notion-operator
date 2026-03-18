@@ -38,6 +38,7 @@ export type WsMeetingEventMessage = {
 
 export type WsVoiceCommandMessage = {
   type:         'voice_command';
+  commandId:    string;
   command:      ParsedCommand;
   originalText: string;
 };
@@ -64,12 +65,23 @@ export type WsConfigUpdatedMessage = {
   config: SavedWorkspaceConfig;
 };
 
+export type WsCommandResultMessage = {
+  type:        'command_result';
+  commandId?:  string;
+  ok:          boolean;
+  commandType: import('./events.js').CommandType;
+  summary:     string;
+  detail?:     string;
+  error?:      string;
+};
+
 export type WebSocketMessage =
   | WsTranscriptMessage
   | WsStatusMessage
   | WsErrorMessage
   | WsMeetingEventMessage
   | WsVoiceCommandMessage
+  | WsCommandResultMessage
   | WsNotionUpdateMessage
   | WsMeetingPageCreatedMessage
   | WsConfigUpdatedMessage;
