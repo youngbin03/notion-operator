@@ -5,44 +5,22 @@ import { createDatabaseItem, createDataSourceItem, updateDatabaseItem } from '..
 import { notionFetch } from '../notion/client.js';
 import { createView, updateView } from '../notion/mcp-client.js';
 
-// ── 마크다운 → Notion 블록 변환 ──────────────────────────────────
-//
-// 간단한 변환: 줄 단위로 paragraph 블록 생성.
-// heading(##), bullet(-) 등을 감지해 변환.
+// ── select → status 속성 자동 변환 ───────────────────────────────
+// Notion "expected to be status" 오류 발생 시 { select: { name } } → { status: { name } } 변환
 
-function markdownToBlocks(markdown: string): Record<string, unknown>[] {
-  const lines = markdown.split('\n');
-  const blocks: Record<string, unknown>[] = [];
-
-  for (const raw of lines) {
-    const line = raw.trimEnd();
-
-    if (!line.trim()) continue;
-
-    if (line.startsWith('## ')) {
-      blocks.push({
-        object: 'block', type: 'heading_2',
-        heading_2: { rich_text: [{ type: 'text', text: { content: line.slice(3) } }] },
-      });
-    } else if (line.startsWith('### ')) {
-      blocks.push({
-        object: 'block', type: 'heading_3',
-        heading_3: { rich_text: [{ type: 'text', text: { content: line.slice(4) } }] },
-      });
-    } else if (line.startsWith('- ') || line.startsWith('* ')) {
-      blocks.push({
-        object: 'block', type: 'bulleted_list_item',
-        bulleted_list_item: { rich_text: [{ type: 'text', text: { content: line.slice(2) } }] },
-      });
+function fixSelectToStatus(
+  properties: Record<string, unknown>,
+): Record<string, unknown> {
+  const fixed: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(properties)) {
+    const v = val as Record<string, unknown>;
+    if (v && typeof v === 'object' && 'select' in v) {
+      fixed[key] = { status: v['select'] };
     } else {
-      blocks.push({
-        object: 'block', type: 'paragraph',
-        paragraph: { rich_text: [{ type: 'text', text: { content: line } }] },
-      });
+      fixed[key] = val;
     }
   }
-
-  return blocks;
+  return fixed;
 }
 
 // ── Worker 시작 ───────────────────────────────────────────────────
@@ -80,18 +58,19 @@ export function startNotionWorker(): void {
             hour: '2-digit', minute: '2-digit',
           });
 
-          // 구분선 + 시간 레이블 + 내용 블록
+          // 구분선 블록 append 후 Markdown API로 내용 삽입
           await appendBlocks(pageId, [
             { object: 'block', type: 'divider', divider: {} },
-            {
-              object: 'block', type: 'heading_3',
-              heading_3: {
-                rich_text: [{ type: 'text', text: { content: `${section}  ${time}` } }],
-                color: 'gray',
-              },
-            },
-            ...markdownToBlocks(markdown),
           ]);
+
+          const sectionContent = `### ${section}  ${time}\n\n${markdown}`;
+          await notionFetch(`/pages/${pageId}/markdown`, {
+            method: 'PATCH',
+            body: JSON.stringify({
+              type: 'insert_content',
+              insert_content: { content: sectionContent },
+            }),
+          });
 
           return { pageId, section };
         }
@@ -104,10 +83,18 @@ export function startNotionWorker(): void {
             page = await createDatabaseItem(dataSourceId, properties);
           } catch (err) {
             const s = String(err);
-            // property 이름 오류면 폴백해도 해결 안 됨 → 그대로 throw
-            if (s.includes('is not a property that exists')) throw err;
-            console.warn(`[worker] createDatabaseItem 실패, data_source_id 폴백: ${s}`);
-            page = await createDataSourceItem(dataSourceId, properties);
+            // "expected to be status": select → status 자동 변환 후 재시도
+            if (s.includes('expected to be status')) {
+              console.warn(`[worker] status 타입 오류 감지 → select→status 변환 후 재시도`);
+              const fixedProps = fixSelectToStatus(properties);
+              page = await createDatabaseItem(dataSourceId, fixedProps);
+            // property 이름 오류 (status 오류 없이 단독)는 폴백해도 해결 안 됨 → throw
+            } else if (s.includes('is not a property that exists')) {
+              throw err;
+            } else {
+              console.warn(`[worker] createDatabaseItem 실패, data_source_id 폴백: ${s}`);
+              page = await createDataSourceItem(dataSourceId, properties);
+            }
           }
           return { pageId: page.id };
         }

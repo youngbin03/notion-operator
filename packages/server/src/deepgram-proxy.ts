@@ -6,11 +6,12 @@ import type { SavedWorkspaceConfig } from '@notion-ai/shared';
 import { TranscriptBuffer, type BufferedSegment } from './services/transcription/buffer.js';
 import { postprocessTranscript } from './services/transcription/postprocess.js';
 import type { ClassifiedEvent } from './services/ai/classifier.js';
-import { createPageWithMarkdown } from './services/notion/pages.js';
+import { createPageWithMarkdown, getPage } from './services/notion/pages.js';
 import { registerSession, unregisterSession, enqueue } from './services/queue/notionQueue.js';
 import { enqueueNotionAction } from './services/notion/executor.js';
 import { MeetingEventType } from './services/ai/classifier.js';
-import { loadConfig } from './services/config.js';
+import { loadConfig, patchConfig } from './services/config.js';
+import { takePageSnapshot, type PageSnapshot } from './services/notion/page-snapshot.js';
 
 // ── Deepgram URL ──────────────────────────────────────────────────
 
@@ -121,6 +122,7 @@ export function createDeepgramProxy(port: number): WebSocketServer {
     const pendingAudio: Buffer[] = [];
     let workspaceConfig: SavedWorkspaceConfig | null = null;
     let meetingPageId: string | null = null;
+    let pageSnapshot: PageSnapshot | null = null;
 
     // 세션 레지스트리에 등록: worker → WS 알림 경로
     registerSession(sessionId, (msg) => {
@@ -158,7 +160,18 @@ export function createDeepgramProxy(port: number): WebSocketServer {
           const toolName = event.type === MeetingEventType.ACTION_ITEM
             ? 'add_action_item'
             : 'update_kanban_status';
-          enqueueNotionAction(toolName, event.extractedData, workspaceConfig, sessionId)
+          // SavedWorkspaceConfig → executor WorkspaceConfig 변환
+          const execConfig: import('./services/notion/executor.js').WorkspaceConfig = {
+            parentPageId:              workspaceConfig.meetingNotesParentId,
+            ...(workspaceConfig.kanbanDbId              ? { kanbanDbId: workspaceConfig.kanbanDbId }                           : {}),
+            ...(workspaceConfig.kanbanDataSourceId      ? { kanbanDataSourceId: workspaceConfig.kanbanDataSourceId }           : {}),
+            ...(workspaceConfig.kanbanDbSchema          ? { kanbanDbSchema: workspaceConfig.kanbanDbSchema }                   : {}),
+            ...(workspaceConfig.actionItemsDbId         ? { actionItemsDbId: workspaceConfig.actionItemsDbId }                 : {}),
+            ...(workspaceConfig.actionItemsDataSourceId ? { actionItemsDataSourceId: workspaceConfig.actionItemsDataSourceId } : {}),
+            ...(workspaceConfig.actionItemsDbSchema     ? { actionItemsDbSchema: workspaceConfig.actionItemsDbSchema }         : {}),
+            ...(pageSnapshot                            ? { snapshot: pageSnapshot }                                           : {}),
+          };
+          enqueueNotionAction(toolName, event.extractedData, execConfig, sessionId)
             .catch((err) => console.error(`[proxy] enqueueNotionAction(${toolName}) error:`, err));
         }
       },
@@ -271,23 +284,61 @@ export function createDeepgramProxy(port: number): WebSocketServer {
         if (msg.type === 'workspace_config' && msg.config) {
           workspaceConfig = msg.config;
 
-          // ── Redis에서 DB 스키마 보완 (extension의 chrome.storage에는 스키마가 없을 수 있음)
+          // ── Redis에서 스키마 + dataSourceId 보완 (extension의 chrome.storage에는 없을 수 있음)
           try {
             const stored = await loadConfig('env-user');
             if (stored) {
-              if (stored.kanbanDbSchema    && !workspaceConfig.kanbanDbSchema)
-                workspaceConfig.kanbanDbSchema    = stored.kanbanDbSchema;
-              if (stored.actionItemsDbSchema && !workspaceConfig.actionItemsDbSchema)
-                workspaceConfig.actionItemsDbSchema = stored.actionItemsDbSchema;
+              if (stored.kanbanDbSchema         && !workspaceConfig.kanbanDbSchema)
+                workspaceConfig.kanbanDbSchema         = stored.kanbanDbSchema;
+              if (stored.actionItemsDbSchema    && !workspaceConfig.actionItemsDbSchema)
+                workspaceConfig.actionItemsDbSchema    = stored.actionItemsDbSchema;
+              if (stored.kanbanDataSourceId     && !workspaceConfig.kanbanDataSourceId)
+                workspaceConfig.kanbanDataSourceId     = stored.kanbanDataSourceId;
+              if (stored.actionItemsDataSourceId && !workspaceConfig.actionItemsDataSourceId)
+                workspaceConfig.actionItemsDataSourceId = stored.actionItemsDataSourceId;
             }
           } catch { /* 스키마 없어도 동작 가능 */ }
 
+          // meetingNotesParentId를 Redis에 저장 — finalize 시 DB ID 오염 방어에 사용
+          if (workspaceConfig.meetingNotesParentId) {
+            patchConfig({ meetingNotesParentId: workspaceConfig.meetingNotesParentId })
+              .catch((err) => console.warn('[proxy] patchConfig meetingNotesParentId 실패:', err));
+          }
+
           console.log(`[proxy] workspace_config received (session=${sessionId}):`, {
-            parentPageId:          workspaceConfig.meetingNotesParentId,
-            kanbanDbId:            workspaceConfig.kanbanDbId,
-            kanbanDbSchema:        workspaceConfig.kanbanDbSchema,
-            actionItemsDbId:       workspaceConfig.actionItemsDbId,
-            actionItemsDbSchema:   workspaceConfig.actionItemsDbSchema,
+            parentPageId:             workspaceConfig.meetingNotesParentId,
+            kanbanDbId:               workspaceConfig.kanbanDbId,
+            kanbanDataSourceId:       workspaceConfig.kanbanDataSourceId,
+            kanbanDbSchema:           workspaceConfig.kanbanDbSchema,
+            actionItemsDbId:          workspaceConfig.actionItemsDbId,
+            actionItemsDataSourceId:  workspaceConfig.actionItemsDataSourceId,
+            actionItemsDbSchema:      workspaceConfig.actionItemsDbSchema,
+          });
+
+          // ── parentPageId 사전 검증 ─────────────────────────────
+          // 404 or in_trash → 명확한 에러를 클라이언트에 전달하고 페이지 생성 중단
+          const parentId = workspaceConfig.meetingNotesParentId;
+          const parentPage = await getPage(parentId).catch(() => null);
+          if (!parentPage || parentPage.in_trash) {
+            const reason = !parentPage
+              ? `부모 페이지(${parentId})를 찾을 수 없습니다. Notion integration에 해당 페이지를 공유(Add connections)했는지 확인하세요.`
+              : `부모 페이지(${parentId})가 휴지통에 있습니다.`;
+            console.error(`[proxy] parentPageId 검증 실패: ${reason}`);
+            const errMsg: WebSocketMessage = { type: 'error', message: reason };
+            if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(errMsg));
+            return; // 페이지 생성 중단
+          }
+
+          // ── 페이지 스냅샷 취득 (비동기, 회의록 생성과 병렬) ──────────
+          takePageSnapshot(
+            parentId,
+            workspaceConfig.kanbanDbId,
+            workspaceConfig.actionItemsDbId,
+          ).then((snap) => {
+            pageSnapshot = snap;
+            console.log(`[proxy] snapshot ready: ${snap.databases.length}개 DB (session=${sessionId})`);
+          }).catch((err) => {
+            console.warn(`[proxy] snapshot 취득 실패 (session=${sessionId}):`, err);
           });
 
           // 빈 회의록 페이지 생성
@@ -297,7 +348,7 @@ export function createDeepgramProxy(port: number): WebSocketServer {
           const title = `${today} 회의록`;
 
           createPageWithMarkdown(
-            workspaceConfig.meetingNotesParentId,
+            parentId,
             title,
             buildMeetingTemplate(title),
           ).then((page) => {
@@ -313,7 +364,13 @@ export function createDeepgramProxy(port: number): WebSocketServer {
               client.send(JSON.stringify(reply));
             }
           }).catch((err) => {
-            console.error('[proxy] createPageWithMarkdown error:', err);
+            const msg = String(err);
+            const friendlyMsg = msg.includes('404')
+              ? `회의록 페이지 생성 실패 — 부모 페이지(${parentId})에 integration 접근 권한이 없습니다. Notion에서 "Add connections"로 공유하세요.`
+              : `회의록 페이지 생성 실패: ${msg}`;
+            console.error('[proxy] createPageWithMarkdown error:', msg);
+            const errMsg: WebSocketMessage = { type: 'error', message: friendlyMsg };
+            if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(errMsg));
           });
         }
       } catch {

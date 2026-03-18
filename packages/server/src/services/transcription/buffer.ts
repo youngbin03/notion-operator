@@ -98,14 +98,17 @@ export class TranscriptBuffer {
   /** extractedData 핵심 필드를 조합해 dedup 키 생성 */
   private buildDedupKey(event: ClassifiedEvent): string {
     const d = event.extractedData;
+    // 공백 정규화: 여러 공백 → 단일 공백, trim — "티로 서비스 조사" ≡ "티로서비스조사"
+    const norm = (s: string, maxLen: number) =>
+      s.replace(/\s+/g, '').toLowerCase().slice(0, maxLen);
     const parts: string[] = [event.type];
     // ACTION_ITEM: task+assignee, STATUS_UPDATE: item+status
-    if (d['task'])      parts.push(String(d['task']).slice(0, 30));
-    if (d['item'])      parts.push(String(d['item']).slice(0, 30));
-    if (d['assignee'])  parts.push(String(d['assignee']).slice(0, 15));
-    if (d['status'])    parts.push(String(d['status']).slice(0, 15));
-    if (d['newStatus']) parts.push(String(d['newStatus']).slice(0, 15));
-    return parts.join('|').toLowerCase();
+    if (d['task'])      parts.push(norm(String(d['task']),      30));
+    if (d['item'])      parts.push(norm(String(d['item']),      30));
+    if (d['assignee'])  parts.push(norm(String(d['assignee']),  15));
+    if (d['status'])    parts.push(norm(String(d['status']),    15));
+    if (d['newStatus']) parts.push(norm(String(d['newStatus']), 15));
+    return parts.join('|');
   }
 
   // ── 주기적 업데이트 실행 ─────────────────────────────────────────

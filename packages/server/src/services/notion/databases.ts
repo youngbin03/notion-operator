@@ -21,8 +21,28 @@ export interface DatabaseFetchResponse {
   [key: string]: unknown;
 }
 
+/** data_source 조회 응답 (Notion API 2026-03-11) */
+export interface DataSourceFetchResponse {
+  id: string;
+  database_id?: string;
+  properties?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
 export async function getDatabase(databaseId: string): Promise<DatabaseFetchResponse> {
   return notionFetch<DatabaseFetchResponse>(`/databases/${databaseId}`);
+}
+
+/**
+ * data_source 메타데이터 조회 (Notion API 2026-03-11).
+ * 엔드포인트가 없거나 실패하면 null을 반환한다.
+ */
+export async function getDataSource(dataSourceId: string): Promise<DataSourceFetchResponse | null> {
+  try {
+    return await notionFetch<DataSourceFetchResponse>(`/data_sources/${dataSourceId}`);
+  } catch {
+    return null;
+  }
 }
 
 export async function queryDatabase(

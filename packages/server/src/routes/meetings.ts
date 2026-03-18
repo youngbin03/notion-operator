@@ -1,10 +1,12 @@
 import { Hono } from 'hono';
 import { processTranscript } from '../services/ai/agent.js';
 import { loadConfig } from '../services/config.js';
-import { replacePageMarkdown } from '../services/notion/pages.js';
-import { createView } from '../services/notion/mcp-client.js';
+import { replacePageMarkdown, createPageWithMarkdown, getPage } from '../services/notion/pages.js';
+import { createView, MCP_VIEWS_ENABLED } from '../services/notion/mcp-client.js';
 import { notionQueue } from '../services/queue/notionQueue.js';
+import { takePageSnapshot, getCachedSnapshot } from '../services/notion/page-snapshot.js';
 import type { TranscriptSegment, WorkspaceConfig, ActionResult } from '@notion-ai/shared';
+import type { WorkspaceConfig as ExecutorConfig } from '../services/notion/executor.js';
 
 const meetings = new Hono();
 
@@ -14,6 +16,86 @@ function formatTranscript(segments: TranscriptSegment[]): string {
     .filter((s) => s.isFinal)
     .map((s) => `[화자${s.speaker}] ${s.text}`)
     .join('\n');
+}
+
+/** Redis에서 스키마 + dataSourceId 보완 */
+async function loadSchemaFromRedis(config: WorkspaceConfig | undefined): Promise<{
+  kanbanDbSchema?: import('@notion-ai/shared').DbSchema;
+  actionItemsDbSchema?: import('@notion-ai/shared').DbSchema;
+  kanbanDataSourceId?: string;
+  actionItemsDataSourceId?: string;
+}> {
+  type SchemaExtra = {
+    kanbanDbSchema?: import('@notion-ai/shared').DbSchema;
+    actionItemsDbSchema?: import('@notion-ai/shared').DbSchema;
+    kanbanDataSourceId?: string;
+    actionItemsDataSourceId?: string;
+  };
+
+  const fromReq: SchemaExtra = {
+    ...(config?.kanbanDbSchema          ? { kanbanDbSchema: config.kanbanDbSchema }                   : {}),
+    ...(config?.actionItemsDbSchema     ? { actionItemsDbSchema: config.actionItemsDbSchema }         : {}),
+    ...(config?.kanbanDataSourceId      ? { kanbanDataSourceId: config.kanbanDataSourceId }           : {}),
+    ...(config?.actionItemsDataSourceId ? { actionItemsDataSourceId: config.actionItemsDataSourceId } : {}),
+  };
+
+  // 전부 있으면 Redis 조회 불필요
+  if (fromReq.kanbanDbSchema && fromReq.actionItemsDbSchema && fromReq.kanbanDataSourceId && fromReq.actionItemsDataSourceId) {
+    return fromReq;
+  }
+
+  try {
+    const stored = await loadConfig('env-user');
+    if (!stored) return fromReq;
+    const merged: SchemaExtra = {
+      ...(fromReq.kanbanDbSchema          ?? stored.kanbanDbSchema          ? { kanbanDbSchema:          fromReq.kanbanDbSchema ?? stored.kanbanDbSchema }                   : {}),
+      ...(fromReq.actionItemsDbSchema     ?? stored.actionItemsDbSchema     ? { actionItemsDbSchema:     fromReq.actionItemsDbSchema ?? stored.actionItemsDbSchema }         : {}),
+      ...(fromReq.kanbanDataSourceId      ?? stored.kanbanDataSourceId      ? { kanbanDataSourceId:      fromReq.kanbanDataSourceId ?? stored.kanbanDataSourceId }           : {}),
+      ...(fromReq.actionItemsDataSourceId ?? stored.actionItemsDataSourceId ? { actionItemsDataSourceId: fromReq.actionItemsDataSourceId ?? stored.actionItemsDataSourceId } : {}),
+    };
+    return merged;
+  } catch {
+    return fromReq;
+  }
+}
+
+function buildExecutorConfig(
+  parentPageId: string,
+  meetingPageId: string | undefined,
+  workspaceConfig: WorkspaceConfig | undefined,
+  extra: {
+    kanbanDbSchema?: import('@notion-ai/shared').DbSchema;
+    actionItemsDbSchema?: import('@notion-ai/shared').DbSchema;
+    kanbanDataSourceId?: string;
+    actionItemsDataSourceId?: string;
+  },
+  snapshot?: import('../services/notion/page-snapshot.js').PageSnapshot,
+): ExecutorConfig {
+  const kanbanDbId      = workspaceConfig?.kanbanDbId     ?? process.env['NOTION_KANBAN_DB_ID'];
+  const actionItemsDbId = workspaceConfig?.actionItemsDbId ?? process.env['NOTION_ACTION_ITEMS_DB_ID'];
+
+  // 스냅샷에서 DB ID / dataSourceId / schema 보완 (기존 값 우선)
+  const snapshotKanban  = snapshot?.databases.find((d) => d.role === 'kanban');
+  const snapshotAction  = snapshot?.databases.find((d) => d.role === 'action_items');
+
+  const resolvedKanbanDbId           = kanbanDbId               ?? snapshotKanban?.databaseId;
+  const resolvedKanbanDsId           = extra.kanbanDataSourceId ?? snapshotKanban?.dataSourceId;
+  const resolvedKanbanSchema         = extra.kanbanDbSchema      ?? snapshotKanban?.schema;
+  const resolvedActionDbId           = actionItemsDbId          ?? snapshotAction?.databaseId;
+  const resolvedActionDsId           = extra.actionItemsDataSourceId ?? snapshotAction?.dataSourceId;
+  const resolvedActionSchema         = extra.actionItemsDbSchema ?? snapshotAction?.schema;
+
+  return {
+    parentPageId,
+    ...(meetingPageId           ? { meetingPageId }              : {}),
+    ...(resolvedKanbanDbId      ? { kanbanDbId: resolvedKanbanDbId }   : {}),
+    ...(resolvedKanbanDsId      ? { kanbanDataSourceId: resolvedKanbanDsId } : {}),
+    ...(resolvedKanbanSchema    ? { kanbanDbSchema: resolvedKanbanSchema }   : {}),
+    ...(resolvedActionDbId      ? { actionItemsDbId: resolvedActionDbId }   : {}),
+    ...(resolvedActionDsId      ? { actionItemsDataSourceId: resolvedActionDsId } : {}),
+    ...(resolvedActionSchema    ? { actionItemsDbSchema: resolvedActionSchema }   : {}),
+    ...(snapshot                ? { snapshot }                   : {}),
+  };
 }
 
 /**
@@ -47,41 +129,26 @@ meetings.post('/process', async (c) => {
     return c.json({ ok: false, error: '확정(isFinal) 전사 텍스트가 없습니다' }, 400);
   }
 
-  const kanbanDbId      = workspaceConfig?.kanbanDbId     ?? process.env['NOTION_KANBAN_DB_ID'];
-  const actionItemsDbId = workspaceConfig?.actionItemsDbId ?? process.env['NOTION_ACTION_ITEMS_DB_ID'];
-
-  // 스키마: 요청에 없으면 Redis에서 보완
-  let kanbanDbSchema      = workspaceConfig?.kanbanDbSchema;
-  let actionItemsDbSchema = workspaceConfig?.actionItemsDbSchema;
-  if (!kanbanDbSchema || !actionItemsDbSchema) {
-    try {
-      const stored = await loadConfig('env-user');
-      if (stored) {
-        if (!kanbanDbSchema      && stored.kanbanDbSchema)      kanbanDbSchema      = stored.kanbanDbSchema;
-        if (!actionItemsDbSchema && stored.actionItemsDbSchema) actionItemsDbSchema = stored.actionItemsDbSchema;
-      }
-    } catch { /* 스키마 없어도 동작 */ }
+  const extra = await loadSchemaFromRedis(workspaceConfig);
+  const schemaFlag = (extra.kanbanDbSchema || extra.actionItemsDbSchema) ? 'yes' : 'no';
+  if (schemaFlag === 'no') {
+    console.warn('[executor] missing schema for route=process');
   }
 
-  const config: import('../services/notion/executor.js').WorkspaceConfig = {
-    parentPageId: notionPageId,
-    ...(kanbanDbId          ? { kanbanDbId }          : {}),
-    ...(kanbanDbSchema      ? { kanbanDbSchema }      : {}),
-    ...(actionItemsDbId     ? { actionItemsDbId }     : {}),
-    ...(actionItemsDbSchema ? { actionItemsDbSchema } : {}),
-  };
+  // 스냅샷: 캐시 우선, 없으면 취득
+  const snapshot = getCachedSnapshot(notionPageId)
+    ?? await takePageSnapshot(
+      notionPageId,
+      workspaceConfig?.kanbanDbId     ?? process.env['NOTION_KANBAN_DB_ID'],
+      workspaceConfig?.actionItemsDbId ?? process.env['NOTION_ACTION_ITEMS_DB_ID'],
+    ).catch((err) => { console.warn('[meetings/process] snapshot 취득 실패:', err); return undefined; });
 
-  console.log(`[meetings] processing ${transcriptSegments.length} segments (${transcript.split('\n').length} lines)`);
+  const config = buildExecutorConfig(notionPageId, undefined, workspaceConfig, extra, snapshot ?? undefined);
+  console.log(`[meetings] processing ${transcriptSegments.length} segments (schema=${schemaFlag}, snapshot=${snapshot ? 'yes' : 'no'})`);
 
   try {
     const result = await processTranscript(transcript, config);
-
-    return c.json({
-      ok: true,
-      pageUrl: result.pageUrl,
-      actions: result.actions,
-      summary: result.finalText,
-    });
+    return c.json({ ok: true, pageUrl: result.pageUrl, actions: result.actions, summary: result.finalText });
   } catch (err) {
     console.error('[meetings] error:', err);
     return c.json({ ok: false, error: String(err) }, 500);
@@ -91,11 +158,6 @@ meetings.post('/process', async (c) => {
 /**
  * POST /api/meetings/finalize
  * 회의 종료 시 호출: 최종 회의록 생성 → 페이지 교체 → 뷰 자동 생성 → 큐 대기
- *
- * body: {
- *   transcriptSegments, notionPageId, meetingPageUrl?,
- *   workspaceConfig?, startedAt?, endedAt?
- * }
  */
 meetings.post('/finalize', async (c) => {
   let body: {
@@ -114,7 +176,8 @@ meetings.post('/finalize', async (c) => {
     return c.json({ ok: false, error: '요청 본문 파싱 실패' }, 400);
   }
 
-  const { transcriptSegments, notionPageId, meetingPageId, workspaceConfig, startedAt, endedAt } = body;
+  const { transcriptSegments, meetingPageId, workspaceConfig, startedAt, endedAt } = body;
+  let { notionPageId } = body;
 
   if (!notionPageId) {
     return c.json({ ok: false, error: 'notionPageId는 필수입니다' }, 400);
@@ -128,36 +191,78 @@ meetings.post('/finalize', async (c) => {
     return c.json({ ok: false, error: '확정(isFinal) 전사 텍스트가 없습니다' }, 400);
   }
 
-  // ── 1. 워크스페이스 설정 + 스키마 보완 ─────────────────────────
-  const kanbanDbId      = workspaceConfig?.kanbanDbId     ?? process.env['NOTION_KANBAN_DB_ID'];
-  const actionItemsDbId = workspaceConfig?.actionItemsDbId ?? process.env['NOTION_ACTION_ITEMS_DB_ID'];
-
-  let kanbanDbSchema      = workspaceConfig?.kanbanDbSchema;
-  let actionItemsDbSchema = workspaceConfig?.actionItemsDbSchema;
-  if (!kanbanDbSchema || !actionItemsDbSchema) {
-    try {
-      const stored = await loadConfig('env-user');
-      if (stored) {
-        if (!kanbanDbSchema      && stored.kanbanDbSchema)      kanbanDbSchema      = stored.kanbanDbSchema;
-        if (!actionItemsDbSchema && stored.actionItemsDbSchema) actionItemsDbSchema = stored.actionItemsDbSchema;
-      }
-    } catch { /* 스키마 없어도 동작 */ }
+  // ── 1. 스키마 + dataSourceId 보완 ────────────────────────────────
+  const extra = await loadSchemaFromRedis(workspaceConfig);
+  const schemaFlag = (extra.kanbanDbSchema || extra.actionItemsDbSchema) ? 'yes' : 'no';
+  if (schemaFlag === 'no') {
+    console.warn('[executor] missing schema for route=finalize');
   }
 
-  const config: import('../services/notion/executor.js').WorkspaceConfig = {
-    parentPageId: notionPageId,
-    ...(meetingPageId       ? { meetingPageId }       : {}),
-    ...(kanbanDbId          ? { kanbanDbId }          : {}),
-    ...(kanbanDbSchema      ? { kanbanDbSchema }      : {}),
-    ...(actionItemsDbId     ? { actionItemsDbId }     : {}),
-    ...(actionItemsDbSchema ? { actionItemsDbSchema } : {}),
-  };
+  // ── 1-b. notionPageId가 알려진 DB ID인지 검증 ─────────────────────
+  //  content script가 칸반 DB URL을 캡처해 오염될 수 있음 → Redis의
+  //  meetingNotesParentId 또는 workspaceConfig의 meetingNotesParentId로 교체
+  {
+    const storedCfg = await loadConfig('env-user').catch(() => null);
+    const knownDbIds = new Set<string>([
+      storedCfg?.kanbanDbId,
+      storedCfg?.actionItemsDbId,
+      workspaceConfig?.kanbanDbId,
+      workspaceConfig?.actionItemsDbId,
+      process.env['NOTION_KANBAN_DB_ID'],
+      process.env['NOTION_ACTION_ITEMS_DB_ID'],
+    ].filter((v): v is string => !!v));
 
-  console.log(`[finalize] processing ${transcriptSegments.length} segments, meetingPageId=${meetingPageId ?? 'none'}`);
+    if (knownDbIds.has(notionPageId)) {
+      const fallback = storedCfg?.meetingNotesParentId;
+      if (fallback) {
+        console.warn(`[finalize] notionPageId=${notionPageId} is a DB ID → using meetingNotesParentId=${fallback} from Redis`);
+        notionPageId = fallback;
+      } else {
+        console.error(`[finalize] notionPageId=${notionPageId} is a DB ID and no meetingNotesParentId in Redis`);
+        return c.json({ ok: false, error: `notionPageId가 데이터베이스 ID입니다. 올바른 Notion 페이지 URL을 사용하세요.` }, 400);
+      }
+    }
+  }
+
+  // ── 1-c. meetingPageId 없으면 회의 시작 전 페이지 미리 생성 ────────
+  let preMeetingPageId: string | undefined = meetingPageId;
+  let preMeetingPageUrl: string | undefined = body.meetingPageUrl;
+  if (!preMeetingPageId) {
+    try {
+      const today = new Date().toLocaleDateString('ko-KR', {
+        year: 'numeric', month: '2-digit', day: '2-digit',
+      }).replace(/\./g, '-').replace(/\s/g, '').replace(/-$/, '');
+      const preTitle = `${today} 회의록`;
+      const prePage = await createPageWithMarkdown(notionPageId, preTitle, [
+        `**날짜:** ${new Date().toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' })}`,
+        `**상태:** 🔄 처리 중`,
+        '',
+        '---',
+        '',
+        '_회의록을 생성하고 있습니다…_',
+      ].join('\n'));
+      preMeetingPageId = prePage.id;
+      preMeetingPageUrl = prePage.url;
+      console.log(`[finalize] pre-created meeting page: ${prePage.url}`);
+    } catch (err) {
+      console.warn('[finalize] pre-create meeting page failed:', err);
+    }
+  }
+
+  // 스냅샷: 캐시 우선, 없으면 취득
+  const snapshot = getCachedSnapshot(notionPageId)
+    ?? await takePageSnapshot(
+      notionPageId,
+      workspaceConfig?.kanbanDbId     ?? process.env['NOTION_KANBAN_DB_ID'],
+      workspaceConfig?.actionItemsDbId ?? process.env['NOTION_ACTION_ITEMS_DB_ID'],
+    ).catch((err) => { console.warn('[meetings/finalize] snapshot 취득 실패:', err); return undefined; });
+
+  const config = buildExecutorConfig(notionPageId, preMeetingPageId, workspaceConfig, extra, snapshot ?? undefined);
+  console.log(`[finalize] processing ${transcriptSegments.length} segments, meetingPageId=${preMeetingPageId ?? 'none'}, schema=${schemaFlag}, snapshot=${snapshot ? 'yes' : 'no'}`);
 
   const allActions: ActionResult[] = [];
 
-  // ── 2. Claude Sonnet으로 최종 회의록 생성 (agentic loop) ───────
+  // ── 2. Claude Sonnet으로 최종 회의록 생성 ───────────────────────
   let agentResult;
   try {
     agentResult = await processTranscript(transcript, config);
@@ -167,9 +272,12 @@ meetings.post('/finalize', async (c) => {
     return c.json({ ok: false, error: `AI 회의록 생성 실패: ${String(err)}` }, 500);
   }
 
-  // ── 3. Notion 페이지 콘텐츠 교체 (최종본으로 replace) ──────────
+  // ── 3. 대상 페이지 검증 + 콘텐츠 교체 ───────────────────────────
+  let recoveredPage = false;
+  let finalPageId: string | undefined = preMeetingPageId;
+  let finalPageUrl: string | undefined = preMeetingPageUrl;
+
   try {
-    // 날짜/시간 메타데이터
     const duration = startedAt && endedAt
       ? Math.round((endedAt - startedAt) / 1000)
       : transcriptSegments.length > 0
@@ -178,15 +286,12 @@ meetings.post('/finalize', async (c) => {
              transcriptSegments[0]!.timestamp) / 1000,
           )
         : 0;
-    const durationStr = duration > 0
-      ? `${Math.floor(duration / 60)}분 ${duration % 60}초`
-      : '';
+    const durationStr = duration > 0 ? `${Math.floor(duration / 60)}분 ${duration % 60}초` : '';
 
     const date = new Date().toLocaleDateString('ko-KR', {
       year: 'numeric', month: 'long', day: 'numeric', weekday: 'long',
     });
 
-    // 최종 회의록 마크다운 조합
     const finalMarkdown = [
       `**날짜:** ${date}`,
       durationStr ? `**소요 시간:** ${durationStr}` : '',
@@ -197,68 +302,93 @@ meetings.post('/finalize', async (c) => {
       agentResult.finalText,
     ].filter(Boolean).join('\n');
 
-    // meetingPageId가 있으면 해당 서브페이지 교체, 없으면 agentResult.pageUrl에서 ID 추출
-    const targetPageId = meetingPageId ?? agentResult.pageUrl?.match(/[0-9a-f]{32}$/i)?.[1];
+    // 페이지 ID 결정 (pre-created 우선, agentResult URL 폴백)
+    let targetPageId = preMeetingPageId
+      ?? agentResult.pageUrl?.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})$/i)?.[1];
+
     if (targetPageId) {
-      await replacePageMarkdown(targetPageId, finalMarkdown);
-      allActions.push({ type: 'replace_content', status: 'ok', detail: '최종 회의록으로 페이지 교체 완료' });
-      console.log(`[finalize] page content replaced (pageId=${targetPageId})`);
+      // 페이지 존재 + in_trash 여부 확인
+      const page = await getPage(targetPageId);
+      const isValid = page !== null && !page.in_trash;
+
+      if (!isValid) {
+        // 삭제됐거나 없음 → 새 페이지 생성
+        const reason = page === null ? '404' : 'in_trash';
+        console.warn(`[finalize] meetingPageId=${targetPageId} 유효하지 않음 (${reason}), 새 페이지 생성`);
+
+        const today = new Date().toLocaleDateString('ko-KR', {
+          year: 'numeric', month: '2-digit', day: '2-digit',
+        }).replace(/\./g, '-').replace(/\s/g, '').replace(/-$/, '');
+        const title = `${today} 회의록 (복구됨)`;
+
+        const newPage = await createPageWithMarkdown(notionPageId, title, finalMarkdown);
+        finalPageId  = newPage.id;
+        finalPageUrl = newPage.url;
+        recoveredPage = true;
+        allActions.push({ type: 'create_page', status: 'ok', detail: `새 페이지 생성으로 복구 (이유: ${reason})` });
+        console.log(`[finalize] recovered page created: ${newPage.url}`);
+      } else {
+        // 정상 교체
+        await replacePageMarkdown(targetPageId, finalMarkdown);
+        finalPageId  = targetPageId;
+        finalPageUrl = page.url as string ?? finalPageUrl;
+        allActions.push({ type: 'replace_content', status: 'ok', detail: '최종 회의록으로 페이지 교체 완료' });
+        console.log(`[finalize] page content replaced (pageId=${targetPageId})`);
+      }
     } else {
       console.warn('[finalize] 교체할 페이지 ID 없음, replace 스킵');
     }
   } catch (err) {
-    console.error('[finalize] replacePageMarkdown error:', err);
+    console.error('[finalize] page replace/create error:', err);
     allActions.push({ type: 'replace_content', status: 'error', detail: `페이지 교체 실패: ${String(err)}` });
   }
 
-  // ── 4. 뷰 자동 생성 (board + calendar, non-critical) ──────────
-  const viewResults: Array<{ db: string; layout: string; ok: boolean }> = [];
+  // ── 4. 뷰 자동 생성 (non-critical, ENABLE_MCP_VIEWS 제어) ────────
+  const kanbanDbId      = workspaceConfig?.kanbanDbId     ?? process.env['NOTION_KANBAN_DB_ID'];
+  const actionItemsDbId = workspaceConfig?.actionItemsDbId ?? process.env['NOTION_ACTION_ITEMS_DB_ID'];
+  const kanbanStatusProp = extra.kanbanDbSchema?.statusProp?.name ?? '상태';
+  const actionDateProp   = extra.actionItemsDbSchema?.dateProp    ?? '마감일';
 
-  if (kanbanDbId) {
-    try {
-      const result = await createView(kanbanDbId, {
-        layout: 'board',
-        group_by: '상태',
-        name: '칸반 보드',
-      });
-      viewResults.push({ db: 'kanban', layout: 'board', ok: !!result });
-      if (result) allActions.push({ type: 'create_view', status: 'ok', detail: '칸반 보드 뷰 생성' });
-    } catch (err) {
-      viewResults.push({ db: 'kanban', layout: 'board', ok: false });
-      console.warn('[finalize] kanban board view creation failed:', err);
+  type ViewResult = { db: string; layout: string; status: 'ok' | 'error' | 'skipped'; reason?: string };
+  const viewResults: ViewResult[] = [];
+
+  if (!MCP_VIEWS_ENABLED) {
+    if (kanbanDbId)      viewResults.push({ db: 'kanban',      layout: 'board',    status: 'skipped', reason: 'ENABLE_MCP_VIEWS=false' });
+    if (actionItemsDbId) viewResults.push({ db: 'actionItems', layout: 'calendar', status: 'skipped', reason: 'ENABLE_MCP_VIEWS=false' });
+  } else {
+    if (kanbanDbId) {
+      try {
+        const result = await createView(kanbanDbId, { layout: 'board', group_by: kanbanStatusProp, name: '칸반 보드' });
+        viewResults.push({ db: 'kanban', layout: 'board', status: result ? 'ok' : 'error', ...(!result ? { reason: 'MCP returned null' } : {}) });
+        if (result) allActions.push({ type: 'create_view', status: 'ok', detail: '칸반 보드 뷰 생성' });
+      } catch (err) {
+        viewResults.push({ db: 'kanban', layout: 'board', status: 'error', reason: String(err) });
+        console.warn('[finalize] kanban board view creation failed:', err);
+      }
+    }
+
+    if (actionItemsDbId) {
+      try {
+        const calResult = await createView(actionItemsDbId, { layout: 'calendar', calendar_by: actionDateProp, name: '마감일 캘린더' });
+        viewResults.push({ db: 'actionItems', layout: 'calendar', status: calResult ? 'ok' : 'error', ...(!calResult ? { reason: 'MCP returned null' } : {}) });
+        if (calResult) allActions.push({ type: 'create_view', status: 'ok', detail: '액션아이템 캘린더 뷰 생성' });
+      } catch (err) {
+        viewResults.push({ db: 'actionItems', layout: 'calendar', status: 'error', reason: String(err) });
+        console.warn('[finalize] action items calendar view creation failed:', err);
+      }
     }
   }
 
-  if (actionItemsDbId) {
-    try {
-      const calResult = await createView(actionItemsDbId, {
-        layout: 'calendar',
-        calendar_by: '마감일',
-        name: '마감일 캘린더',
-      });
-      viewResults.push({ db: 'actionItems', layout: 'calendar', ok: !!calResult });
-      if (calResult) allActions.push({ type: 'create_view', status: 'ok', detail: '액션아이템 캘린더 뷰 생성' });
-    } catch (err) {
-      viewResults.push({ db: 'actionItems', layout: 'calendar', ok: false });
-      console.warn('[finalize] action items calendar view creation failed:', err);
-    }
-  }
-
-  // ── 5. 대기열에 남은 작업이 완료될 때까지 대기 (최대 15초) ─────
+  // ── 5. 큐 대기 (최대 15초) ────────────────────────────────────
   let queueDrained = false;
   try {
     const waitStart = Date.now();
-    const MAX_WAIT = 15_000;
-
-    while (Date.now() - waitStart < MAX_WAIT) {
+    while (Date.now() - waitStart < 15_000) {
       const [waiting, active] = await Promise.all([
         notionQueue.getWaitingCount(),
         notionQueue.getActiveCount(),
       ]);
-      if (waiting === 0 && active === 0) {
-        queueDrained = true;
-        break;
-      }
+      if (waiting === 0 && active === 0) { queueDrained = true; break; }
       await new Promise((r) => setTimeout(r, 500));
     }
     console.log(`[finalize] queue drained=${queueDrained}`);
@@ -266,13 +396,13 @@ meetings.post('/finalize', async (c) => {
     console.warn('[finalize] queue wait check failed');
   }
 
-  // ── 6. 응답 ──────────────────────────────────────────────────────
-  // 참석자 추출 (화자 번호에서)
   const speakers = new Set(transcriptSegments.filter((s) => s.isFinal).map((s) => s.speaker));
 
   return c.json({
     ok: true,
-    pageUrl: agentResult.pageUrl ?? body.meetingPageUrl,
+    pageUrl: finalPageUrl ?? agentResult.pageUrl,
+    ...(finalPageId ? { meetingPageId: finalPageId } : {}),
+    ...(recoveredPage ? { recoveredPage: true } : {}),
     actions: allActions,
     summary: agentResult.finalText,
     meetingMeta: {

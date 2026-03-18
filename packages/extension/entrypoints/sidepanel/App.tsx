@@ -391,6 +391,8 @@ export default function App() {
     setMeetingPageUrl(null);
     setMeetingPageId(null);
     setNotionUpdate(null);
+    // stale notionPageId 세션 스토리지 정리 (이전 세션의 DB ID가 오염되지 않도록)
+    await chrome.storage.session.remove(['meetingPageId', 'meetingPageUrl', 'notionPageId']).catch(() => {});
 
     const tabId = await getTabId();
     if (!tabId) { setError('활성 탭을 찾을 수 없습니다.'); return; }
@@ -399,7 +401,14 @@ export default function App() {
       workspaceConfig?: unknown;
     };
 
-    const res = await chrome.runtime.sendMessage({ type: 'START_RECORDING', tabId, workspaceConfig })
+    // workspaceConfig 없어도 현재 notionPageId를 meetingNotesParentId로 사용해 WS에 전달
+    const currentPageId = useTranscriptStore.getState().notionPageId;
+    const wsCfg = workspaceConfig as { meetingNotesParentId?: string } | undefined;
+    const configToSend = (wsCfg?.meetingNotesParentId)
+      ? workspaceConfig
+      : (currentPageId ? { ...(wsCfg ?? {}), meetingNotesParentId: currentPageId } : workspaceConfig);
+
+    const res = await chrome.runtime.sendMessage({ type: 'START_RECORDING', tabId, workspaceConfig: configToSend })
       .catch((e: Error) => ({ ok: false, error: String(e) })) as { ok: boolean; error?: string };
 
     if (!res.ok) { setError(res.error ?? '녹음을 시작할 수 없습니다.'); return; }
@@ -460,11 +469,15 @@ export default function App() {
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (notionJwt) headers['Authorization'] = `Bearer ${notionJwt}`;
 
+      // meetingNotesParentId 우선 — URL 기반 notionPageId는 칸반 DB 등 오염 가능성 있음
+      const wsCfg = workspaceConfig as { meetingNotesParentId?: string } | undefined;
+      const effectiveParentId = wsCfg?.meetingNotesParentId ?? notionPageId;
+
       const res = await fetch(`${SERVER_URL}/api/meetings/finalize`, {
         method: 'POST', headers,
         body: JSON.stringify({
           transcriptSegments: segments,
-          notionPageId,
+          notionPageId: effectiveParentId,
           meetingPageId,
           meetingPageUrl,
           workspaceConfig: workspaceConfig ?? {},

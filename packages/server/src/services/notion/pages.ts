@@ -8,11 +8,6 @@ export interface PageResponse {
   [key: string]: unknown;
 }
 
-interface BlockChildrenResponse {
-  results: Array<{ id: string; [key: string]: unknown }>;
-  next_cursor: string | null;
-  has_more: boolean;
-}
 
 /**
  * 마크다운으로 새 페이지 생성 (Notion Markdown API, 2025-09-03+)
@@ -52,47 +47,23 @@ export async function appendBlocks(
   });
 }
 
-/**
- * 페이지의 모든 블록 ID 조회
- */
-async function getAllBlockIds(pageId: string): Promise<string[]> {
-  const ids: string[] = [];
-  let cursor: string | null = null;
-
-  do {
-    const path: string = cursor
-      ? `/blocks/${pageId}/children?start_cursor=${cursor}`
-      : `/blocks/${pageId}/children`;
-    const res: BlockChildrenResponse = await notionFetch<BlockChildrenResponse>(path, { method: 'GET' });
-    ids.push(...res.results.map((b: { id: string }) => b.id));
-    cursor = res.has_more ? res.next_cursor : null;
-  } while (cursor);
-
-  return ids;
-}
 
 /**
- * 페이지 콘텐츠 전체 교체
- * NOTE: Notion Markdown API는 PUT/PATCH 미지원.
- *       기존 블록을 모두 삭제 후 paragraph 블록으로 재삽입합니다.
+ * 페이지 콘텐츠 전체 교체 (Notion Markdown API, 2026-03-11+)
+ * PATCH /v1/pages/:pageId/markdown  { type: "replace_content", replace_content: { content } }
+ * — # ## - [ ] **bold** 등 마크다운 문법이 올바르게 렌더링됨.
  */
 export async function replacePageMarkdown(
   pageId: string,
   markdown: string,
 ): Promise<void> {
-  const blockIds = await getAllBlockIds(pageId);
-  // 병렬 삭제 (rate limit 고려해 순차 처리)
-  for (const id of blockIds) {
-    await notionFetch(`/blocks/${id}`, { method: 'DELETE' });
-  }
-  await appendBlocks(pageId, [
-    {
-      type: 'paragraph',
-      paragraph: {
-        rich_text: [{ type: 'text', text: { content: markdown } }],
-      },
-    },
-  ]);
+  await notionFetch(`/pages/${pageId}/markdown`, {
+    method: 'PATCH',
+    body: JSON.stringify({
+      type: 'replace_content',
+      replace_content: { new_str: markdown },
+    }),
+  });
 }
 
 /**
@@ -119,6 +90,18 @@ export async function updatePageMarkdown(
       },
     },
   ]);
+}
+
+/**
+ * 페이지 정보 조회 (존재 여부 + in_trash 확인용)
+ * 404 또는 기타 오류 시 null 반환
+ */
+export async function getPage(pageId: string): Promise<PageResponse | null> {
+  try {
+    return await notionFetch<PageResponse>(`/pages/${pageId}`, { method: 'GET' });
+  } catch {
+    return null;
+  }
 }
 
 /**

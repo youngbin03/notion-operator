@@ -83,14 +83,22 @@ export async function classifyTranscript(
       .map((b) => b.text)
       .join('');
 
-    const jsonMatch = rawOutput.match(/\{[\s\S]*\}/);
-    if (!jsonMatch) return null;
+    // code fence 제거 후 첫 { ... } 추출
+    const cleaned = rawOutput
+      .replace(/```json\s*/gi, '')
+      .replace(/```\s*/g, '')
+      .trim();
+    const start = cleaned.indexOf('{');
+    const end   = cleaned.lastIndexOf('}');
+    if (start === -1 || end <= start) return null;
 
-    const parsed = JSON.parse(jsonMatch[0]) as {
-      type:          string;
-      confidence:    number;
-      extractedData: Record<string, unknown>;
-    };
+    let parsed: { type: string; confidence: number; extractedData: Record<string, unknown> };
+    try {
+      parsed = JSON.parse(cleaned.slice(start, end + 1)) as typeof parsed;
+    } catch (parseErr) {
+      console.warn('[classifier] JSON parse failed (fallback null):', parseErr);
+      return null;
+    }
 
     const eventType = parsed.type as MeetingEventType;
     if (!Object.values(MeetingEventType).includes(eventType)) return null;

@@ -363,6 +363,11 @@ export default defineBackground(() => {
         }
 
         case 'MEETING_PAGE_CREATED':
+          // 패널이 닫혀 있어도 잃지 않도록 session storage에 저장
+          await chrome.storage.session.set({
+            meetingPageId:  message.pageId,
+            meetingPageUrl: message.pageUrl,
+          }).catch(() => {});
           chrome.runtime.sendMessage({
             type: 'MEETING_PAGE_CREATED', pageId: message.pageId, pageUrl: message.pageUrl,
           }).catch(() => {});

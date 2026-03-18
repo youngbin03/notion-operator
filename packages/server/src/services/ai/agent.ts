@@ -1,6 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { executeNotionAction, type WorkspaceConfig } from '../notion/executor.js';
 import type { ActionResult } from '@notion-ai/shared';
+import type { PageSnapshot, SnapshotDb } from '../notion/page-snapshot.js';
 
 const MODEL = 'claude-sonnet-4-20250514';
 
@@ -111,24 +112,71 @@ const TOOLS: Anthropic.Tool[] = [
   },
 ];
 
+// ── 스냅샷 컨텍스트 빌더 ────────────────────────────────────────
+
+function buildSnapshotContext(snapshot: PageSnapshot): string {
+  if (snapshot.databases.length === 0) return '';
+
+  const lines: string[] = [
+    '',
+    '## 기존 Notion 데이터 (세션 시작 시 읽어온 스냅샷)',
+    '',
+    '> **중요:** 아래 목록에 있는 항목을 언급하는 경우 반드시 정확한 제목을 그대로 사용하세요.',
+    '> 새 항목과 기존 항목을 구별해 불필요한 중복을 방지하세요.',
+  ];
+
+  const roleLabel: Record<SnapshotDb['role'], string> = {
+    kanban:       '칸반보드 (update_kanban_status 대상)',
+    action_items: '액션 아이템 DB (add_action_item 중복 방지)',
+    general:      '기타 DB',
+  };
+
+  for (const db of snapshot.databases) {
+    lines.push('');
+    lines.push(`### ${db.name} — ${roleLabel[db.role]}`);
+    if (db.items.length === 0) {
+      lines.push('_(항목 없음)_');
+    } else {
+      for (const item of db.items) {
+        lines.push(`- **${item.title}** (현재 상태: ${item.status || '없음'})`);
+      }
+    }
+  }
+
+  return lines.join('\n');
+}
+
 // ── 시스템 프롬프트 빌더 ─────────────────────────────────────────
 
 function buildSystemPrompt(config: WorkspaceConfig): string {
   const features: string[] = ['- create_meeting_note: 항상 호출 (회의 전체 구조화)'];
-  if (config.kanbanDbId) features.push('- update_kanban_status: 진행 상황이 보고된 작업 상태 업데이트');
+  if (config.kanbanDbId)      features.push('- update_kanban_status: 진행 상황이 보고된 작업 상태 업데이트');
   if (config.actionItemsDbId) features.push('- add_action_item: 마감일·담당자가 명시된 업무 등록');
 
-  // 실제 DB 스키마에서 상태값 추출
+  // 칸반 상태 옵션
   const kanbanStatusOptions = config.kanbanDbSchema?.statusProp?.options;
-  const actionStatusOptions = config.actionItemsDbSchema?.statusProp?.options;
-
-  const kanbanStatusStr = kanbanStatusOptions?.length
+  const kanbanStatusStr     = kanbanStatusOptions?.length
     ? kanbanStatusOptions.map((o) => `"${o}"`).join(' | ')
-    : '"백로그" | "진행중" | "완료" | "보류"';
+    : '"백로그" | "진행 중" | "완료" | "보류"';
 
-  const actionStatusStr = actionStatusOptions?.length
+  // 액션 아이템 상태 옵션
+  const actionStatusOptions = config.actionItemsDbSchema?.statusProp?.options;
+  const actionStatusStr     = actionStatusOptions?.length
     ? actionStatusOptions.map((o) => `"${o}"`).join(' | ')
-    : '"Not started" | "In progress" | "Done"';
+    : '"시작 전" | "진행 중" | "완료"';
+
+  // 우선순위 옵션
+  const priorityOptions = config.actionItemsDbSchema?.priorityOptions;
+  const priorityStr     = priorityOptions?.length
+    ? priorityOptions.map((o) => `"${o}"`).join(' | ')
+    : '"높음" | "중간" | "낮음"';
+
+  // 칸반 상태 속성명
+  const kanbanStatusName  = config.kanbanDbSchema?.statusProp?.name  ?? '상태';
+  // 액션 아이템 우선순위 속성명
+  const actionPriorityName = config.actionItemsDbSchema?.priorityProp ?? '우선순위';
+
+  const snapshotContext = config.snapshot ? buildSnapshotContext(config.snapshot) : '';
 
   return `너는 회의의 AI 비서다.
 전사 텍스트를 분석하여 적절한 도구를 호출하라.
@@ -137,11 +185,13 @@ function buildSystemPrompt(config: WorkspaceConfig): string {
 ## 워크스페이스 매핑
 
 **Notion 데이터베이스 구조:**
-- 회의록 DB: title, attendees(multi_select), date, summary
-- 칸반보드 DB: title, status(select), assignee, sprint
-  - 상태값 (반드시 이 중 하나만 사용): ${kanbanStatusStr}
-- 액션 아이템 DB: title, assignee, due_date(date), priority(select: high/medium/low), status
-  - 상태값 (반드시 이 중 하나만 사용): ${actionStatusStr}
+- 칸반보드 DB
+  - ${kanbanStatusName} (반드시 아래 옵션 중 하나만 사용): ${kanbanStatusStr}
+- 액션 아이템 DB
+  - ${actionPriorityName} (반드시 아래 옵션 중 하나만 사용): ${priorityStr}
+  - 상태 (반드시 아래 옵션 중 하나만 사용): ${actionStatusStr}
+
+**주의:** 위에 나열된 옵션 이외의 값을 사용하면 오류가 발생합니다. 애매하면 null 또는 첫 번째 옵션을 사용하세요.
 
 ## 활성화된 기능
 ${features.join('\n')}
@@ -150,7 +200,7 @@ ${features.join('\n')}
 1. 회의가 시작되면 반드시 create_meeting_note를 호출하여 전체 회의를 구조화
 2. 진행 상황이 보고된 작업은 update_kanban_status로 상태 업데이트
 3. 마감일과 담당자가 명시된 업무는 add_action_item으로 등록
-4. 하나의 전사에서 여러 tool을 순서대로 호출할 수 있음`;
+4. 하나의 전사에서 여러 tool을 순서대로 호출할 수 있음${snapshotContext}`;
 }
 
 // ── processTranscript: 실제 Notion 실행 포함 ────────────────────

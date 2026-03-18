@@ -22,31 +22,42 @@ events.post('/execute', async (c) => {
   if (!event || !workspaceConfig) {
     return c.json({ ok: false, error: 'event, workspaceConfig 필수' }, 400);
   }
-
   if (!workspaceConfig.meetingNotesParentId) {
     return c.json({ ok: false, error: 'meetingNotesParentId 필수' }, 400);
   }
 
-  // 스키마: 요청에 없으면 Redis에서 보완
+  // ── 스키마 + dataSourceId: 요청에 없으면 Redis에서 보완 ────────
   let kanbanDbSchema      = workspaceConfig.kanbanDbSchema;
   let actionItemsDbSchema = workspaceConfig.actionItemsDbSchema;
-  if (!kanbanDbSchema || !actionItemsDbSchema) {
+  let kanbanDataSourceId  = workspaceConfig.kanbanDataSourceId;
+  let actionItemsDataSourceId = workspaceConfig.actionItemsDataSourceId;
+
+  if (!kanbanDbSchema || !actionItemsDbSchema || !kanbanDataSourceId || !actionItemsDataSourceId) {
     try {
       const stored = await loadConfig('env-user');
       if (stored) {
-        if (!kanbanDbSchema      && stored.kanbanDbSchema)      kanbanDbSchema      = stored.kanbanDbSchema;
-        if (!actionItemsDbSchema && stored.actionItemsDbSchema) actionItemsDbSchema = stored.actionItemsDbSchema;
+        if (!kanbanDbSchema         && stored.kanbanDbSchema)         kanbanDbSchema         = stored.kanbanDbSchema;
+        if (!actionItemsDbSchema    && stored.actionItemsDbSchema)    actionItemsDbSchema    = stored.actionItemsDbSchema;
+        if (!kanbanDataSourceId     && stored.kanbanDataSourceId)     kanbanDataSourceId     = stored.kanbanDataSourceId;
+        if (!actionItemsDataSourceId && stored.actionItemsDataSourceId) actionItemsDataSourceId = stored.actionItemsDataSourceId;
       }
     } catch { /* 스키마 없어도 동작 */ }
   }
 
+  const schemaFlag = (kanbanDbSchema || actionItemsDbSchema) ? 'yes' : 'no';
+  if (schemaFlag === 'no') {
+    console.warn(`[executor] missing schema for route=events`);
+  }
+
   const config: WorkspaceConfig = {
     parentPageId: workspaceConfig.meetingNotesParentId,
-    ...(workspaceConfig.kanbanDbId      ? { kanbanDbId:      workspaceConfig.kanbanDbId }      : {}),
-    ...(kanbanDbSchema                  ? { kanbanDbSchema }                                   : {}),
-    ...(workspaceConfig.actionItemsDbId ? { actionItemsDbId: workspaceConfig.actionItemsDbId } : {}),
-    ...(actionItemsDbSchema             ? { actionItemsDbSchema }                              : {}),
-    ...(workspaceConfig.teamMembers     ? { teamMembers:     workspaceConfig.teamMembers }     : {}),
+    ...(workspaceConfig.kanbanDbId          ? { kanbanDbId:          workspaceConfig.kanbanDbId }          : {}),
+    ...(kanbanDataSourceId                  ? { kanbanDataSourceId }                                        : {}),
+    ...(kanbanDbSchema                      ? { kanbanDbSchema }                                            : {}),
+    ...(workspaceConfig.actionItemsDbId     ? { actionItemsDbId:     workspaceConfig.actionItemsDbId }     : {}),
+    ...(actionItemsDataSourceId             ? { actionItemsDataSourceId }                                   : {}),
+    ...(actionItemsDbSchema                 ? { actionItemsDbSchema }                                       : {}),
+    ...(workspaceConfig.teamMembers         ? { teamMembers:         workspaceConfig.teamMembers }         : {}),
   };
 
   // 이벤트 타입 → Notion 액션 매핑
@@ -76,10 +87,10 @@ events.post('/execute', async (c) => {
       notionTool = 'update_kanban_status';
       const d = event.extractedData;
       input = {
-        item_title: (d['item'] as string | undefined) ?? event.rawText.slice(0, 100),
-        old_status: (d['oldStatus'] as string | undefined) ?? '백로그',
-        new_status: (d['status'] as string | undefined) ?? '진행중',
-        assignee:   (d['assignee'] as string | undefined) ?? '미정',
+        item_title: (d['item'] as string | undefined)      ?? event.rawText.slice(0, 100),
+        old_status: (d['oldStatus'] as string | undefined) ?? '',
+        new_status: (d['status']   as string | undefined)  ?? '',
+        assignee:   (d['assignee'] as string | undefined)  ?? '',
       };
       break;
     }
@@ -90,7 +101,7 @@ events.post('/execute', async (c) => {
 
   try {
     const result = await executeNotionAction(notionTool, input, config);
-    console.log(`[events] execute ${notionTool}: ${result.status} — ${result.detail}`);
+    console.log(`[events] execute ${notionTool}: ${result.status} — ${result.detail} (schema=${schemaFlag})`);
     return c.json({ ok: result.status === 'ok', result });
   } catch (err) {
     console.error('[events] execute error:', err);

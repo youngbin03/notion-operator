@@ -8,7 +8,8 @@ import workspace from './routes/workspace.js';
 import events from './routes/events.js';
 import { authMiddleware } from './middleware/auth.js';
 import { startNotionWorker } from './services/queue/worker.js';
-import { closeMcpClient } from './services/notion/mcp-client.js';
+import { initMcpClient, closeMcpClient } from './services/notion/mcp-client.js';
+import { startMcpServer, stopMcpServer } from './services/notion/mcp-server-manager.js';
 
 const app = new Hono();
 
@@ -45,6 +46,15 @@ serve({ fetch: app.fetch, port });
 
 console.log(`Server running on http://localhost:${port}`);
 
-// 프로세스 종료 시 MCP 연결 정리
-process.on('SIGINT',  () => { closeMcpClient().finally(() => process.exit(0)); });
-process.on('SIGTERM', () => { closeMcpClient().finally(() => process.exit(0)); });
+// MCP 서버 사이드카 시작 후 클라이언트 연결 (비동기, 실패해도 메인 서버 영향 없음)
+startMcpServer()
+  .then(() => initMcpClient())
+  .catch((err) => console.warn('[mcp-manager] 시작 실패:', err));
+
+// 프로세스 종료 시 정리
+const shutdown = () => {
+  stopMcpServer();
+  closeMcpClient().finally(() => process.exit(0));
+};
+process.on('SIGINT',  shutdown);
+process.on('SIGTERM', shutdown);
