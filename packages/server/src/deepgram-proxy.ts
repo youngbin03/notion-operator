@@ -1,17 +1,15 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import { randomUUID } from 'crypto';
-import Anthropic from '@anthropic-ai/sdk';
 import type { WebSocketMessage, WsCommandResultMessage } from '@notion-ai/shared';
 import type { SavedWorkspaceConfig } from '@notion-ai/shared';
-import { TranscriptBuffer, type BufferedSegment } from './services/transcription/buffer.js';
+import { TranscriptBuffer } from './services/transcription/buffer.js';
 import { postprocessTranscript } from './services/transcription/postprocess.js';
 import type { ClassifiedEvent } from './services/ai/classifier.js';
 import { createPageWithMarkdown, getPage } from './services/notion/pages.js';
 import { registerSession, unregisterSession, enqueue, markSessionHasKnowledge } from './services/queue/notionQueue.js';
 import { loadConfig, patchConfig } from './services/config.js';
 import { takePageSnapshot, type PageSnapshot } from './services/notion/page-snapshot.js';
-import { loadProjectKnowledge, knowledgeToSnapshot, type ProjectKnowledge } from './services/notion/knowledge-loader.js';
-import { KnowledgeExecutor } from './services/ai/knowledge-executor.js';
+import { KnowledgeSession } from './services/notion/knowledge-session.js';
 import type { ParsedCommand } from '@notion-ai/shared';
 
 // ── Deepgram URL ──────────────────────────────────────────────────
@@ -52,60 +50,24 @@ function buildMeetingTemplate(title: string): string {
     year: 'numeric', month: 'long', day: 'numeric', weekday: 'long',
   });
   return [
-    `**날짜:** ${date}`,
-    `**상태:** 🔴 진행 중`,
+    `> 🔴 ${date} 녹음 진행 중...`,
+    '',
+    '## 참석자',
+    '',
+    '_(자동 감지 시 업데이트)_',
+    '',
+    '## 실시간 기록',
+    '',
+    '_(음성 명령 결과와 주요 이벤트가 여기에 실시간 추가됩니다)_',
     '',
     '---',
+    '<!-- live-section-end -->',
     '',
-    '## 📋 요약',
-    '',
-    '_회의가 진행 중입니다…_',
-    '',
-    '## ✅ 액션 아이템',
-    '',
-    '_아직 감지된 항목이 없습니다_',
-    '',
-    '## 🔄 진행상황 업데이트',
-    '',
-    '_업데이트 대기 중…_',
+    '---',
+    '<!-- meeting-end-marker -->',
   ].join('\n');
 }
 
-// ── 2분 주기 회의록 업데이트 생성 (Claude Haiku) ─────────────────
-
-async function generateMeetingUpdate(segments: BufferedSegment[]): Promise<string | null> {
-  if (segments.length === 0) return null;
-
-  const apiKey = process.env['ANTHROPIC_API_KEY'];
-  if (!apiKey) return null;
-
-  const transcript = segments
-    .map((s) => `[화자${s.speaker + 1}] ${s.text}`)
-    .join('\n');
-
-  try {
-    const client = new Anthropic({ apiKey });
-    const resp = await client.messages.create({
-      model:      'claude-haiku-4-5-20251001',
-      max_tokens: 500,
-      system:     '당신은 회의 전사 내용을 한국어로 요약하는 어시스턴트입니다. 간결하고 명확하게 작성하세요.',
-      messages:   [{
-        role:    'user',
-        content: `다음 회의 전사 내용을 2-4줄로 요약하세요. 핵심 논의사항, 결정사항, 액션아이템을 중심으로 요약하세요.\n\n${transcript}`,
-      }],
-    });
-
-    const text = resp.content
-      .filter((b): b is Anthropic.TextBlock => b.type === 'text')
-      .map((b) => b.text)
-      .join('');
-
-    return text || null;
-  } catch (err) {
-    console.error('[proxy] generateMeetingUpdate error:', err);
-    return null;
-  }
-}
 
 // ── Deepgram 프록시 생성 ──────────────────────────────────────────
 
@@ -123,8 +85,8 @@ export function createDeepgramProxy(port: number): WebSocketServer {
     const pendingAudio: Buffer[] = [];
     let workspaceConfig: SavedWorkspaceConfig | null = null;
     let meetingPageId: string | null = null;
-    let pageSnapshot:   PageSnapshot    | null = null;
-    let pageKnowledge:  ProjectKnowledge | null = null;
+    let pageSnapshot:     PageSnapshot     | null = null;
+    let knowledgeSession: KnowledgeSession | null = null;
 
     // 세션 레지스트리에 등록: worker → WS 알림 경로
     registerSession(sessionId, (msg) => {
@@ -138,10 +100,11 @@ export function createDeepgramProxy(port: number): WebSocketServer {
       // ① 분류 이벤트 → 클라이언트 전달
       (event: ClassifiedEvent) => {
 
-        // knowledge 세션: ACTION_ITEM/STATUS_UPDATE는 voice command 파이프라인이 처리.
+        // knowledge/semanticMap 세션: ACTION_ITEM/STATUS_UPDATE는 voice command 파이프라인이 처리.
         // 이 두 타입을 client로 보내면 extension이 /events/execute(레거시 경로)를
         // 호출할 수 있으므로, knowledge 로드 완료 후에는 전달하지 않는다.
-        if (pageKnowledge && (event.type === 'ACTION_ITEM' || event.type === 'STATUS_UPDATE')) {
+        const hasContext = knowledgeSession?.isReady() ?? false;
+        if (hasContext && (event.type === 'ACTION_ITEM' || event.type === 'STATUS_UPDATE')) {
           console.log(`[proxy] classifier event skipped (knowledge session): ${event.type}`);
           return;
         }
@@ -163,22 +126,8 @@ export function createDeepgramProxy(port: number): WebSocketServer {
         }
       },
 
-      // ② 2분 주기 업데이트 → 회의록 페이지 갱신
-      async (segments: BufferedSegment[]) => {
-        if (!meetingPageId) return;
-
-        const summary = await generateMeetingUpdate(segments);
-        if (!summary) return;
-
-        await enqueue({
-          type:      'update-page',
-          sessionId,
-          pageId:    meetingPageId,
-          markdown:  summary,
-          section:   '📋 업데이트',
-        });
-        console.log(`[proxy] queued meeting update (session=${sessionId})`);
-      },
+      // ② 주기적 전사 기록 비활성화 (실시간 명령 결과만 기록)
+      undefined,
 
       // ③ 음성 명령 감지
       (cmd, originalText) => {
@@ -187,31 +136,36 @@ export function createDeepgramProxy(port: number): WebSocketServer {
           cmd.commandType === 'query_and_display' ||
           cmd.commandType === 'summarize';
 
-        if (isAutoExec && pageKnowledge && meetingPageId) {
+        const sendResult = (result: { ok: boolean; commandType: string; summary: string; detail?: string; error?: string }) => {
+          const resultMsg: WsCommandResultMessage = {
+            type: 'command_result', commandId,
+            ok: result.ok, commandType: result.commandType as ParsedCommand['commandType'], summary: result.summary,
+          };
+          if (result.detail) resultMsg.detail = result.detail;
+          if (result.error)  resultMsg.error  = result.error;
+          if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(resultMsg));
+        };
+
+        if (isAutoExec && meetingPageId) {
           // read-only 명령 → 서버 즉시 실행 (클라이언트 확인 불필요)
+          // hasSemanticMap() = Phase B 완료 → 명령 수신 가능 (Phase C 미완료면 내부 큐에 보관)
           console.log(`[proxy] auto-executing: ${cmd.commandType} (session=${sessionId})`);
-          const executor = new KnowledgeExecutor(pageKnowledge, meetingPageId);
-          executor.execute(cmd).then((result) => {
-            const resultMsg: WsCommandResultMessage = {
-              type:        'command_result',
-              commandId,
-              ok:          result.ok,
-              commandType: result.commandType,
-              summary:     result.summary,
-            };
-            if (result.detail) resultMsg.detail = result.detail;
-            if (result.error)  resultMsg.error  = result.error;
-            if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(resultMsg));
-            console.log(`[proxy] auto-exec result: ${cmd.commandType} ok=${result.ok} (session=${sessionId})`);
-          }).catch((err) => {
-            const errMsg: WsCommandResultMessage = {
-              type: 'command_result', commandId, ok: false,
-              commandType: cmd.commandType, summary: '자동 실행 실패', error: String(err),
-            };
-            if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(errMsg));
-          });
+          const execPromise = knowledgeSession?.hasSemanticMap()
+            ? knowledgeSession.executeCommand(cmd, meetingPageId, commandId)
+            : null;
+
+          if (execPromise) {
+            execPromise.then(sendResult).catch((err) => {
+              sendResult({ ok: false, commandType: cmd.commandType, summary: '자동 실행 실패', error: String(err) });
+            });
+          } else {
+            // Phase A/B도 미완료 → 클라이언트 토스트로 대기
+            const msg: WebSocketMessage = { type: 'voice_command', commandId, command: cmd, originalText };
+            if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(msg));
+            console.log(`[proxy] voice_command sent (Phase B 미완료): ${cmd.commandType} (session=${sessionId})`);
+          }
         } else {
-          // write 명령 or knowledge 미로드 → 클라이언트 토스트로 확인
+          // write 명령 or 컨텍스트 미로드 → 클라이언트 토스트로 확인
           const msg: WebSocketMessage = {
             type: 'voice_command', commandId, command: cmd, originalText,
           };
@@ -314,19 +268,18 @@ export function createDeepgramProxy(port: number): WebSocketServer {
         if (msg.type === 'command_execute' && msg.command) {
           const commandId = msg.commandId ?? randomUUID();
 
-          if (!meetingPageId || !pageKnowledge) {
+          if (!meetingPageId || !knowledgeSession?.hasSemanticMap()) {
             const errMsg: WsCommandResultMessage = {
               type: 'command_result', commandId, ok: false,
               commandType: msg.command.commandType,
               summary: '회의록 또는 워크스페이스 정보가 아직 준비되지 않았습니다.',
-              error: 'meeting page or knowledge not ready',
+              error: 'meeting page or knowledge session not ready',
             };
             if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(errMsg));
             return;
           }
 
-          const executor = new KnowledgeExecutor(pageKnowledge, meetingPageId);
-          executor.execute(msg.command).then((result) => {
+          knowledgeSession.executeCommand(msg.command, meetingPageId, commandId).then((result) => {
             const resultMsg: WsCommandResultMessage = {
               type: 'command_result', commandId,
               ok: result.ok, commandType: result.commandType, summary: result.summary,
@@ -374,21 +327,26 @@ export function createDeepgramProxy(port: number): WebSocketServer {
             return; // 페이지 생성 중단
           }
 
-          // ── 프로젝트 지식 로드 (비동기, 회의록 생성과 병렬) ──────────
-          loadProjectKnowledge(parentId)
-            .then((knowledge) => {
-              pageKnowledge = knowledge;
-              pageSnapshot  = knowledgeToSnapshot(knowledge);
-              buffer.setKnowledge(knowledge); // 명령 감지에 knowledge 주입
+          // ── KnowledgeSession 초기화 (Phase A→B→C, 비동기) ────────
+          knowledgeSession = new KnowledgeSession();
+          // 대기 큐 결과를 클라이언트로 전달하는 콜백 등록
+          knowledgeSession.setResultHandler((msg) => {
+            if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(msg));
+          });
+          knowledgeSession.initialize(parentId, buffer)
+            .then(() => {
               markSessionHasKnowledge(sessionId); // BullMQ 레거시 DB 작업 스킵 플래그
+              const map = knowledgeSession!.getSemanticMap();
               console.log(
-                `[proxy] knowledge ready: ${knowledge.databases.length}개 DB, ` +
-                `${knowledge.teamMembers.length}명 팀원 (session=${sessionId})`,
+                `[proxy] KnowledgeSession ready: ` +
+                `${map ? Object.keys(map.databases).length : 0}개 DB, ` +
+                `${knowledgeSession!.getTeamMembers().length}명 팀원 ` +
+                `(session=${sessionId})`,
               );
             })
             .catch((err) => {
-              // knowledge 실패 시 기존 snapshot으로 폴백
-              console.warn(`[proxy] knowledge 로드 실패, snapshot 폴백 (session=${sessionId}):`, err);
+              // KnowledgeSession 실패 시 snapshot으로 폴백
+              console.warn(`[proxy] KnowledgeSession 초기화 실패, snapshot 폴백 (session=${sessionId}):`, err);
               takePageSnapshot(parentId)
                 .then((snap) => { pageSnapshot = snap; })
                 .catch(console.warn);

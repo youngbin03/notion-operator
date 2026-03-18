@@ -188,6 +188,13 @@ function setupRecorderInTab() {
       reply({ ok: true });
       return;
     }
+    if (msg.type === 'COMMAND_CANCEL') {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'command_cancel', commandId: msg.commandId }));
+      }
+      reply({ ok: true });
+      return;
+    }
     if (msg.type === 'START_RECORDING') {
       startRecording(msg.workspaceConfig)
         .then(() => reply({ ok: true }))
@@ -363,10 +370,37 @@ export default defineBackground(() => {
           sendResponse({ ok: true });
           break;
 
+        case 'VOICE_COMMAND': {
+          // tab injected recorder → overlay content script + sidepanel 릴레이
+          const tabId = message.tabId ?? senderTabId;
+          if (tabId) sendToTab(tabId, {
+            type:         'VOICE_COMMAND',
+            commandId:    message.commandId,
+            command:      message.command,
+            originalText: message.originalText,
+          });
+          chrome.runtime.sendMessage({
+            type:         'VOICE_COMMAND',
+            commandId:    message.commandId,
+            command:      message.command,
+            originalText: message.originalText,
+          }).catch(() => {});
+          sendResponse({ ok: true });
+          break;
+        }
+
         case 'EXECUTE_COMMAND': {
           // overlay → tab의 injected recorder → WS 서버
           const tabId = message.tabId ?? senderTabId;
           if (tabId) sendToTab(tabId, { type: 'EXECUTE_COMMAND', commandId: message.commandId, command: message.command });
+          sendResponse({ ok: true });
+          break;
+        }
+
+        case 'COMMAND_CANCEL': {
+          // overlay → tab의 injected recorder → WS 서버
+          const tabId = message.tabId ?? senderTabId;
+          if (tabId) sendToTab(tabId, { type: 'COMMAND_CANCEL', commandId: message.commandId });
           sendResponse({ ok: true });
           break;
         }

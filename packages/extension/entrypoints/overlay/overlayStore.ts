@@ -40,7 +40,7 @@ interface OverlayState {
   resolveToast:     (id: string) => void;
   expireToast:      (id: string) => void;
   clearToasts:      () => void;
-  addCommandToast:    (entry: Omit<CommandToastEntry, 'id' | 'addedAt' | 'status'>) => void;
+  addCommandToast:    (entry: Omit<CommandToastEntry, 'id' | 'addedAt' | 'status'> & { status?: CommandToastStatus }) => void;
   updateCommandToast: (commandId: string, status: CommandToastStatus, resultSummary?: string) => void;
   resolveCommand:     (id: string) => void;
   setNotionUpdate:    (v: OverlayState['notionUpdate']) => void;
@@ -62,7 +62,7 @@ export const useOverlayStore = create<OverlayState>((set) => ({
   setElapsed:      (v) => set({ elapsed: v }),
   setNotionUpdate: (v) => set({ notionUpdate: v }),
 
-  addCommandToast: ({ commandId, command, originalText }) =>
+  addCommandToast: ({ commandId, command, originalText, status, resultSummary }) =>
     set((s) => {
       const entry: CommandToastEntry = {
         id:          `cmd-${Date.now()}`,
@@ -70,7 +70,8 @@ export const useOverlayStore = create<OverlayState>((set) => ({
         command,
         originalText,
         addedAt:     Date.now(),
-        status:      'pending',
+        status:      status ?? 'pending',
+        ...(resultSummary !== undefined ? { resultSummary } : {}),
       };
       return { commandToasts: [...s.commandToasts, entry] };
     }),

@@ -4,6 +4,8 @@ import { detectCommand } from '../ai/command-detector.js';
 import { parseCommand } from '../ai/command-parser.js';
 import { buildKnowledgeContext } from '../ai/context-builder.js';
 import type { ProjectKnowledge } from '../notion/knowledge-loader.js';
+import type { PageStructure } from '../notion/schema-parser.js';
+import type { SemanticMap } from '../ai/semantic-mapper.js';
 import type { ParsedCommand } from '@notion-ai/shared';
 
 // ── 상수 ─────────────────────────────────────────────────────────
@@ -34,9 +36,16 @@ export class TranscriptBuffer {
   private commandClaimedTimestamps = new Set<number>(); // knowledge 세션: 명령 처리 완료된 세그먼트
   private destroyed                = false;             // destroy() 후 콜백 차단
 
-  // knowledge 로드 완료 대기 Promise (knowledge 없이 명령이 도착한 경우 최대 15초 대기)
-  private knowledgeReadyResolve: ((k: ProjectKnowledge) => void) | null = null;
-  private knowledgeReadyPromise: Promise<ProjectKnowledge>;
+  // Phase A/B 결과 (새 경량 경로)
+  private pageStructure?: PageStructure;
+  private semanticMap?:   SemanticMap;
+
+  // 컨텍스트 준비 대기 Promise
+  // 새 경로: SemanticMap 완료 시 resolve
+  // 레거시: ProjectKnowledge 로드 시 resolve
+  // resolve 값: null → 새 경로(semanticMap 사용), non-null → 레거시(knowledge 사용)
+  private knowledgeReadyResolve: ((k: ProjectKnowledge | null) => void) | null = null;
+  private knowledgeReadyPromise: Promise<ProjectKnowledge | null>;
 
   private classifierTimer: ReturnType<typeof setInterval> | null = null;
   private updaterTimer:    ReturnType<typeof setInterval> | null = null;
@@ -47,7 +56,7 @@ export class TranscriptBuffer {
     private readonly onVoiceCommand?:    (cmd: ParsedCommand, rawText: string) => void,
     private knowledge?:                  ProjectKnowledge,
   ) {
-    this.knowledgeReadyPromise = new Promise<ProjectKnowledge>((resolve) => {
+    this.knowledgeReadyPromise = new Promise<ProjectKnowledge | null>((resolve) => {
       this.knowledgeReadyResolve = resolve;
     });
 
@@ -66,12 +75,28 @@ export class TranscriptBuffer {
     }
   }
 
-  // ── knowledge 주입 (비동기 로드 후 호출) ───────────────────────
+  // ── 컨텍스트 주입 ────────────────────────────────────────────────
 
+  /** 레거시: ProjectKnowledge 로드 완료 시 호출 */
   setKnowledge(knowledge: ProjectKnowledge): void {
     this.knowledge = knowledge;
     if (this.knowledgeReadyResolve) {
       this.knowledgeReadyResolve(knowledge);
+      this.knowledgeReadyResolve = null;
+    }
+  }
+
+  /** Phase A 완료 시 호출 — 이후 파서에 SQL 스키마 전달 가능 */
+  setPageStructure(ps: PageStructure): void {
+    this.pageStructure = ps;
+  }
+
+  /** Phase B 완료 시 호출 — 파서가 vocabulary 활용 가능, 명령 파싱 시작 */
+  setSemanticMap(map: SemanticMap): void {
+    this.semanticMap = map;
+    // Phase B 완료 → 컨텍스트 준비됨 (null = 새 경로 사용)
+    if (this.knowledgeReadyResolve) {
+      this.knowledgeReadyResolve(null);
       this.knowledgeReadyResolve = null;
     }
   }
@@ -90,9 +115,9 @@ export class TranscriptBuffer {
     this.allSegments.push(seg);
 
     // ── 명령 감지: 실시간 per-segment ────────────────────────────
-    if (this.onVoiceCommand && checkCommandKeyword(text, this.knowledge)) {
-      if (this.knowledge) {
-        // knowledge 세션: 이 세그먼트는 명령으로 처리 → classifier 제외
+    if (this.onVoiceCommand && checkCommandKeyword(text, this.knowledge, this.semanticMap)) {
+      if (this.knowledge || this.semanticMap) {
+        // knowledge 또는 semanticMap 세션: 이 세그먼트는 명령으로 처리 → classifier 제외
         this.commandClaimedTimestamps.add(timestamp);
         setTimeout(
           () => this.commandClaimedTimestamps.delete(timestamp),
@@ -155,17 +180,12 @@ export class TranscriptBuffer {
 
     console.log(`[buffer] voice command detected (conf=${detection.confidence.toFixed(2)}): "${fullText.slice(0, 50)}"`);
 
-    // knowledge가 아직 로드 중이면 최대 15초 대기 → parseCommand에 올바른 컨텍스트 전달
-    let activeKnowledge = this.knowledge;
-    if (!activeKnowledge && this.onVoiceCommand) {
-      console.log('[buffer] waiting for knowledge to load (max 15s)...');
+    // SemanticMap(Phase B) 또는 knowledge(레거시) 대기 — 최대 15초
+    const hasContext = this.semanticMap || this.knowledge;
+    if (!hasContext && this.onVoiceCommand) {
+      console.log('[buffer] waiting for context (Phase B or knowledge, max 15s)...');
       const timeout = new Promise<null>((res) => setTimeout(() => res(null), 15_000));
-      activeKnowledge = await Promise.race([this.knowledgeReadyPromise, timeout]) ?? undefined;
-      if (activeKnowledge) {
-        console.log('[buffer] knowledge ready, continuing parse');
-      } else {
-        console.log('[buffer] knowledge wait timed out, parsing without context');
-      }
+      await Promise.race([this.knowledgeReadyPromise, timeout]);
     }
 
     // 세션이 종료된 경우 실행 취소
@@ -174,17 +194,24 @@ export class TranscriptBuffer {
       return;
     }
 
-    const knowledgeContext = activeKnowledge
-      ? buildKnowledgeContext(activeKnowledge)
-      : '';
-
     // 최근 3개 세그먼트 + fullText로 컨텍스트 구성 → 파서가 더 정확하게 해석
     const contextText = [
       ...this.segments.slice(-4, -1).map((s) => s.text),
       fullText,
     ].join(' ');
 
-    const parsed = await parseCommand({ text: contextText, knowledgeContext });
+    // 컨텍스트 빌드: SemanticMap 우선(경량), 없으면 레거시(전체 항목)
+    const parsed = this.semanticMap && this.pageStructure
+      ? await parseCommand({
+          text:        contextText,
+          sqlSchemas:  this.pageStructure.databases.map((d) => d.sqlDefinition).join('\n\n'),
+          vocabulary:  this.semanticMap.vocabulary,
+          memberNames: Object.keys(this.semanticMap.members),
+        })
+      : await parseCommand({
+          text:             contextText,
+          knowledgeContext: this.knowledge ? buildKnowledgeContext(this.knowledge) : '',
+        });
     console.log(`[buffer] command parsed: ${parsed.commandType} (conf=${parsed.confidence.toFixed(2)})`);
 
     // confidence 0.5 미만이면 신뢰도 부족 → 실행 안 함

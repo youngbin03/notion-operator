@@ -387,7 +387,7 @@ async function fetchDbItems(
 
 // ── 팀원 조회 ────────────────────────────────────────────────────
 
-async function fetchWorkspaceUsers(): Promise<TeamMember[]> {
+export async function fetchWorkspaceUsers(): Promise<TeamMember[]> {
   try {
     const res = await notionFetch<{
       results: Array<{ id: string; type: string; name?: string; person?: { email?: string } }>;

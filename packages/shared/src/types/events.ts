@@ -17,12 +17,18 @@ export type CommandType =
   | 'create_items'       // 새 항목 생성
   | 'update_properties'  // 속성 변경
   | 'summarize'          // 현황 요약
-  | 'navigate';          // 페이지 열기
+  | 'navigate'           // 페이지 열기
+  | 'fetch_page'         // 하위 페이지 내용 조회 후 회의록에 삽입
+  | 'query_sub_db';      // 하위 페이지 내부 DB 조회
 
 export interface FilterCondition {
-  prop:  string;
-  op:    'equals' | 'not_equals' | 'contains';
-  value: string;
+  prop:      string;
+  op?:       'equals' | 'not_equals' | 'contains'
+           | 'after' | 'before' | 'on_or_after' | 'on_or_before'
+           | 'date_range';   // value에 상대 키워드: today|this_week|next_week|this_month|overdue
+  value?:    string;
+  /** 의미 기반 필터 — CommandResolver가 statusFlow로 변환 */
+  semantic?: 'not_done' | 'done' | 'in_progress' | 'not_started';
 }
 
 export interface PropertyUpdate {

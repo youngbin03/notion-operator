@@ -59,6 +59,7 @@ export default function App() {
       command?:      ParsedCommand;
       commandId?:    string;
       originalText?: string;
+      commandType?:  string;
       status?:       'ok' | 'error';
       action?:       string;
       detail?:       string;
@@ -117,12 +118,27 @@ export default function App() {
           break;
 
         case 'COMMAND_RESULT': {
-          if (msg.commandId) {
-            updateCommandToast(
-              msg.commandId,
-              msg.ok ? 'success' : 'error',
-              msg.summary ?? msg.error,
-            );
+          if (!msg.commandId) break;
+          const resultSummary = msg.summary ?? msg.error;
+          const existing = useOverlayStore.getState().commandToasts.find(
+            (t) => t.commandId === msg.commandId,
+          );
+          if (existing) {
+            updateCommandToast(msg.commandId, msg.ok ? 'success' : 'error', resultSummary);
+          } else if (msg.commandType) {
+            // auto-execute: VOICE_COMMAND 없이 결과만 도착 → 결과 토스트 직접 생성
+            addCommandToast({
+              commandId:    msg.commandId,
+              command:      {
+                commandType: msg.commandType as ParsedCommand['commandType'],
+                confidence:  1,
+                ambiguous:   false,
+              },
+              originalText:  '',
+              status:        msg.ok ? 'success' : 'error',
+              resultSummary,
+            });
+            setVisible(true);
           }
           break;
         }
@@ -214,8 +230,27 @@ export default function App() {
   }, [updateCommandToast]);
 
   const handleCommandDismiss = useCallback((id: string) => {
+    const entry = useOverlayStore.getState().commandToasts.find((t) => t.id === id);
+    if (entry?.status === 'pending') {
+      chrome.runtime.sendMessage({
+        type:      'COMMAND_CANCEL',
+        commandId: entry.commandId,
+      }).catch(() => {});
+    }
     resolveCommand(id);
   }, [resolveCommand]);
+
+  const handleCommandRetry = useCallback((id: string) => {
+    const entry = useOverlayStore.getState().commandToasts.find((t) => t.id === id);
+    if (entry) {
+      updateCommandToast(entry.commandId, 'executing');
+      chrome.runtime.sendMessage({
+        type:      'EXECUTE_COMMAND',
+        commandId: entry.commandId,
+        command:   entry.command,
+      }).catch(console.error);
+    }
+  }, [updateCommandToast]);
 
   // 표시할 것이 없으면 렌더링 생략
   const hasContent = isRecording || activeToasts.length > 0 || commandToasts.length > 0;
@@ -243,6 +278,7 @@ export default function App() {
               toast={t}
               onExecute={handleCommandExecute}
               onDismiss={handleCommandDismiss}
+              onRetry={handleCommandRetry}
             />
           ))}
         </div>

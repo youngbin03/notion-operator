@@ -67,6 +67,39 @@ export async function replacePageMarkdown(
 }
 
 /**
+ * 페이지 하단에 마크다운 섹션을 append (기존 내용 보존).
+ * Notion Markdown API의 update_content 타입 사용.
+ * sentinel 문자열이 없으면 replace_content로 폴백한다.
+ */
+export async function appendPageMarkdown(
+  pageId:   string,
+  content:  string,
+  sentinel: string = '<!-- meeting-end-marker -->',
+): Promise<void> {
+  try {
+    await notionFetch(`/pages/${pageId}/markdown`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        type: 'update_content',
+        update_content: {
+          old_str: sentinel,
+          new_str: `${content}\n${sentinel}`,
+        },
+      }),
+    });
+  } catch {
+    // sentinel 없거나 update_content 미지원 → 끝에 insert_content 폴백
+    await notionFetch(`/pages/${pageId}/markdown`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        type: 'insert_content',
+        insert_content: { content },
+      }),
+    });
+  }
+}
+
+/**
  * 페이지에 검색 텍스트 이후로 새 섹션을 추가 (append)
  * NOTE: Notion Blocks API는 in-place 치환 미지원.
  *       search 텍스트는 검증용으로 사용하고, newContent를 끝에 append합니다.

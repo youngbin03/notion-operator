@@ -1,4 +1,5 @@
 import type { ProjectKnowledge } from '../notion/knowledge-loader.js';
+import type { SemanticMap } from './semantic-mapper.js';
 
 // ── 도구 지칭어 ────────────────────────────────────────────────────
 const TOOL_KEYWORDS = [
@@ -34,8 +35,9 @@ const REQUEST_SUFFIXES = ['해줘', '해주세요', '해줘요'];
  *  4) knowledge DB명 / 스프린트명 포함
  */
 export function checkCommandKeyword(
-  text:      string,
-  knowledge: ProjectKnowledge | null | undefined,
+  text:        string,
+  knowledge:   ProjectKnowledge | null | undefined,
+  semanticMap: SemanticMap | null | undefined = undefined,
 ): boolean {
   // 1. 도구 지칭어
   if (TOOL_KEYWORDS.some((k) => text.includes(k))) return true;
@@ -63,6 +65,13 @@ export function checkCommandKeyword(
       for (const item of db.items) {
         if (item.title.length >= 4 && text.includes(item.title)) return true;
       }
+    }
+  }
+
+  // 4b. semanticMap DB명 (새 경로 — knowledge 없을 때)
+  if (semanticMap) {
+    for (const dbName of Object.keys(semanticMap.databases)) {
+      if (dbName.length >= 2 && text.includes(dbName)) return true;
     }
   }
 

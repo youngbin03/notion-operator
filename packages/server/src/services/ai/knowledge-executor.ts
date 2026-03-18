@@ -40,15 +40,16 @@ function matchCondition(
   op:  FilterCondition['op'],
   expected: string,
 ): boolean {
-  if (val == null) return op === 'not_equals';
+  const effectiveOp = op ?? 'equals';
+  if (val == null) return effectiveOp === 'not_equals';
   if (Array.isArray(val)) {
-    switch (op) {
+    switch (effectiveOp) {
       case 'equals':     return val.includes(expected);
       case 'not_equals': return !val.includes(expected);
       case 'contains':   return val.some((v) => v.includes(expected));
     }
   }
-  switch (op) {
+  switch (effectiveOp) {
     case 'equals':     return val === expected;
     case 'not_equals': return val !== expected;
     case 'contains':   return val.includes(expected);
@@ -65,10 +66,12 @@ function filterItems(
       const rawVal = item.properties[cond.prop];
       // properties 맵에 없으면 status 필드로 폴백 (status 속성명이 다를 수 있음)
       const val = rawVal !== undefined ? rawVal : item.status;
+      // semantic 필터는 legacy executor에서 단순 처리 (새 경로에서는 CommandResolver가 담당)
+      if (cond.semantic) return true;
       return matchCondition(
         val as string | string[] | null | undefined,
         cond.op,
-        cond.value,
+        cond.value ?? '',
       );
     }),
   );
@@ -251,7 +254,7 @@ async function createDbPage(
 }
 
 /** 회의록 페이지에 마크다운 섹션 append */
-async function appendToMeeting(
+export async function appendToMeeting(
   meetingPageId: string,
   markdown:      string,
 ): Promise<void> {

@@ -1,7 +1,8 @@
 import { Hono } from 'hono';
-import { processTranscript } from '../services/ai/agent.js';
+import { processTranscript, generateFinalSummary } from '../services/ai/agent.js';
 import { loadConfig } from '../services/config.js';
-import { replacePageMarkdown, createPageWithMarkdown, getPage } from '../services/notion/pages.js';
+import { replacePageMarkdown, appendPageMarkdown, createPageWithMarkdown, getPage } from '../services/notion/pages.js';
+import { notionFetch } from '../services/notion/client.js';
 import { createView, MCP_VIEWS_ENABLED } from '../services/notion/mcp-client.js';
 import { notionQueue } from '../services/queue/notionQueue.js';
 import { takePageSnapshot, getCachedSnapshot } from '../services/notion/page-snapshot.js';
@@ -11,6 +12,7 @@ import {
   knowledgeToSnapshot,
 } from '../services/notion/knowledge-loader.js';
 import type { ProjectKnowledge } from '../services/notion/knowledge-loader.js';
+import { buildKnowledgeContext } from '../services/ai/context-builder.js';
 import type { TranscriptSegment, WorkspaceConfig, ActionResult } from '@notion-ai/shared';
 import type { WorkspaceConfig as ExecutorConfig } from '../services/notion/executor.js';
 
@@ -286,83 +288,150 @@ meetings.post('/finalize', async (c) => {
 
   const allActions: ActionResult[] = [];
 
-  // ── 2. Claude Sonnet으로 최종 회의록 생성 ───────────────────────
-  // knowledge 세션: DB 쓰기(add_action_item, update_kanban_status)는 live 중
-  // voice command 파이프라인이 이미 처리했으므로 agent에게 DB ID를 숨겨 중복 방지.
-  const agentConfig = (() => {
-    if (!knowledge) return config;
-    // knowledge 세션: kanbanDbId/actionItemsDbId를 제거해 agent DB 쓰기 방지
-    const { kanbanDbId: _k, actionItemsDbId: _a, ...rest } = config;
-    return rest;
-  })();
+  const duration = startedAt && endedAt
+    ? Math.round((endedAt - startedAt) / 1000)
+    : transcriptSegments.length > 0
+      ? Math.round(
+          (transcriptSegments[transcriptSegments.length - 1]!.timestamp -
+           transcriptSegments[0]!.timestamp) / 1000,
+        )
+      : 0;
+  const durationStr = duration > 0 ? `${Math.floor(duration / 60)}분 ${duration % 60}초` : '알 수 없음';
 
-  let agentResult;
-  try {
-    agentResult = await processTranscript(transcript, agentConfig);
-    allActions.push(...agentResult.actions);
-  } catch (err) {
-    console.error('[finalize] processTranscript error:', err);
-    return c.json({ ok: false, error: `AI 회의록 생성 실패: ${String(err)}` }, 500);
+  const date = new Date().toLocaleDateString('ko-KR', {
+    year: 'numeric', month: 'long', day: 'numeric', weekday: 'long',
+  });
+
+  const isKnowledgeSession = !!knowledge;
+
+  // ── 2. 최종 요약 생성 ────────────────────────────────────────────
+  // knowledge 세션: create_meeting_note 등 도구 호출 없이 순수 텍스트 요약만 생성
+  //   (DB 조작은 이미 실시간 KnowledgeSession이 처리함 — 중복 방지)
+  // 레거시 세션: 기존 processTranscript (전체 페이지 교체 포함)
+  let summaryText = '';
+  let agentPageUrl: string | undefined;
+
+  if (isKnowledgeSession) {
+    try {
+      const knowledgeCtx = knowledge ? buildKnowledgeContext(knowledge) : '';
+      summaryText = await generateFinalSummary(transcript, knowledgeCtx);
+      allActions.push({ type: 'generate_summary', status: 'ok', detail: '최종 요약 생성 완료 (도구 없음)' });
+    } catch (err) {
+      console.error('[finalize] generateFinalSummary error:', err);
+      summaryText = '_요약 생성 실패_';
+      allActions.push({ type: 'generate_summary', status: 'error', detail: String(err) });
+    }
+  } else {
+    try {
+      const agentResult = await processTranscript(transcript, config);
+      allActions.push(...agentResult.actions);
+      summaryText  = agentResult.finalText;
+      agentPageUrl = agentResult.pageUrl;
+    } catch (err) {
+      console.error('[finalize] processTranscript error:', err);
+      return c.json({ ok: false, error: `AI 회의록 생성 실패: ${String(err)}` }, 500);
+    }
   }
 
-  // ── 3. 대상 페이지 검증 + 콘텐츠 교체 ───────────────────────────
+  // ── 3. 대상 페이지 검증 + 콘텐츠 교체 / 업데이트 ──────────────────
   let recoveredPage = false;
   let finalPageId: string | undefined = preMeetingPageId;
   let finalPageUrl: string | undefined = preMeetingPageUrl;
 
+  const speakers = new Set(transcriptSegments.filter((s) => s.isFinal).map((s) => s.speaker));
+
   try {
-    const duration = startedAt && endedAt
-      ? Math.round((endedAt - startedAt) / 1000)
-      : transcriptSegments.length > 0
-        ? Math.round(
-            (transcriptSegments[transcriptSegments.length - 1]!.timestamp -
-             transcriptSegments[0]!.timestamp) / 1000,
-          )
-        : 0;
-    const durationStr = duration > 0 ? `${Math.floor(duration / 60)}분 ${duration % 60}초` : '';
-
-    const date = new Date().toLocaleDateString('ko-KR', {
-      year: 'numeric', month: 'long', day: 'numeric', weekday: 'long',
-    });
-
-    const finalMarkdown = [
-      `**날짜:** ${date}`,
-      durationStr ? `**소요 시간:** ${durationStr}` : '',
-      `**상태:** ✅ 완료`,
-      '',
-      '---',
-      '',
-      agentResult.finalText,
-    ].filter(Boolean).join('\n');
-
-    // 페이지 ID 결정 (pre-created 우선, agentResult URL 폴백)
+    // 페이지 ID 결정 (pre-created 우선, agent URL 폴백)
     let targetPageId = preMeetingPageId
-      ?? agentResult.pageUrl?.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})$/i)?.[1];
+      ?? agentPageUrl?.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32})$/i)?.[1];
 
     if (targetPageId) {
-      // 페이지 존재 + in_trash 여부 확인
       const page = await getPage(targetPageId);
       const isValid = page !== null && !page.in_trash;
 
       if (!isValid) {
-        // 삭제됐거나 없음 → 새 페이지 생성
+        // 삭제됐거나 없음 → 새 페이지 생성 (레거시 형식으로 복구)
         const reason = page === null ? '404' : 'in_trash';
         console.warn(`[finalize] meetingPageId=${targetPageId} 유효하지 않음 (${reason}), 새 페이지 생성`);
 
         const today = new Date().toLocaleDateString('ko-KR', {
           year: 'numeric', month: '2-digit', day: '2-digit',
         }).replace(/\./g, '-').replace(/\s/g, '').replace(/-$/, '');
-        const title = `${today} 회의록 (복구됨)`;
 
-        const newPage = await createPageWithMarkdown(notionPageId, title, finalMarkdown);
-        finalPageId  = newPage.id;
-        finalPageUrl = newPage.url;
+        const recoveryMarkdown = [
+          `**날짜:** ${date}`,
+          `**소요 시간:** ${durationStr}`,
+          `**상태:** ✅ 완료`,
+          '',
+          '---',
+          '',
+          summaryText || '_요약 없음_',
+        ].join('\n');
+
+        const newPage = await createPageWithMarkdown(notionPageId, `${today} 회의록 (복구됨)`, recoveryMarkdown);
+        finalPageId   = newPage.id;
+        finalPageUrl  = newPage.url;
         recoveredPage = true;
         allActions.push({ type: 'create_page', status: 'ok', detail: `새 페이지 생성으로 복구 (이유: ${reason})` });
         console.log(`[finalize] recovered page created: ${newPage.url}`);
+
+      } else if (isKnowledgeSession) {
+        // ── Knowledge 세션: 실시간 내용 100% 보존 ──────────────────
+        // 1. 상단 상태 배너: "🔴 녹음 진행 중..." → "✅ 회의 종료"
+        try {
+          await notionFetch(`/pages/${targetPageId}/markdown`, {
+            method: 'PATCH',
+            body: JSON.stringify({
+              type: 'update_content',
+              update_content: {
+                old_str: '> 🔴',
+                new_str: `> ✅ 회의 종료 | ${durationStr} | ${speakers.size}명 참석`,
+              },
+            }),
+          });
+        } catch {
+          console.warn('[finalize] status banner update failed (non-critical)');
+        }
+
+        // 2. 최종 요약을 meeting-end-marker 앞에 삽입
+        const summarySection = [
+          '## 📝 최종 요약',
+          '',
+          summaryText || '_요약 없음_',
+          '',
+          '---',
+          '<!-- meeting-end-marker -->',
+        ].join('\n');
+
+        await notionFetch(`/pages/${targetPageId}/markdown`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            type: 'update_content',
+            update_content: {
+              old_str: '---\n<!-- meeting-end-marker -->',
+              new_str: summarySection,
+            },
+          }),
+        });
+
+        finalPageId  = targetPageId;
+        finalPageUrl = page.url as string ?? finalPageUrl;
+        allActions.push({ type: 'append_summary', status: 'ok', detail: '최종 요약 삽입 완료 (보존 모드)' });
+        console.log(`[finalize] summary appended (보존 모드, pageId=${targetPageId})`);
+
       } else {
-        // 정상 교체
-        await replacePageMarkdown(targetPageId, finalMarkdown);
+        // ── 레거시 세션: 전체 교체 ──────────────────────────────────
+        const legacyMarkdown = [
+          `**날짜:** ${date}`,
+          `**소요 시간:** ${durationStr}`,
+          `**상태:** ✅ 완료`,
+          '',
+          '---',
+          '',
+          summaryText || '_요약 없음_',
+        ].join('\n');
+
+        await replacePageMarkdown(targetPageId, legacyMarkdown);
         finalPageId  = targetPageId;
         finalPageUrl = page.url as string ?? finalPageUrl;
         allActions.push({ type: 'replace_content', status: 'ok', detail: '최종 회의록으로 페이지 교체 완료' });
@@ -372,8 +441,8 @@ meetings.post('/finalize', async (c) => {
       console.warn('[finalize] 교체할 페이지 ID 없음, replace 스킵');
     }
   } catch (err) {
-    console.error('[finalize] page replace/create error:', err);
-    allActions.push({ type: 'replace_content', status: 'error', detail: `페이지 교체 실패: ${String(err)}` });
+    console.error('[finalize] page update error:', err);
+    allActions.push({ type: 'replace_content', status: 'error', detail: `페이지 업데이트 실패: ${String(err)}` });
   }
 
   // ── 4. 뷰 자동 생성 (non-critical, ENABLE_MCP_VIEWS 제어) ────────
@@ -429,15 +498,13 @@ meetings.post('/finalize', async (c) => {
     console.warn('[finalize] queue wait check failed');
   }
 
-  const speakers = new Set(transcriptSegments.filter((s) => s.isFinal).map((s) => s.speaker));
-
   return c.json({
     ok: true,
-    pageUrl: finalPageUrl ?? agentResult.pageUrl,
+    pageUrl: finalPageUrl,
     ...(finalPageId ? { meetingPageId: finalPageId } : {}),
     ...(recoveredPage ? { recoveredPage: true } : {}),
     actions: allActions,
-    summary: agentResult.finalText,
+    summary: summaryText,
     meetingMeta: {
       duration: startedAt && endedAt ? endedAt - startedAt : undefined,
       speakerCount: speakers.size,

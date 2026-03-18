@@ -1,4 +1,5 @@
 import type { ProjectKnowledge, DatabaseKnowledge, KnowledgeItem } from '../notion/knowledge-loader.js';
+import type { VocabularyEntry } from './semantic-mapper.js';
 
 // ── 토큰 추정 ─────────────────────────────────────────────────────
 // 한국어 혼합 텍스트: 1 토큰 ≈ 3.5자 (보수적 추정)
@@ -163,4 +164,38 @@ export function buildKnowledgeContext(
   }
 
   return sections.join('\n');
+}
+
+// ── buildSemanticContext (Phase A/B 결과 기반, ~1200 토큰) ────────
+//
+// command-parser.ts가 사용하는 경량 컨텍스트.
+// SQL 스키마 + vocabulary + 팀원 목록으로 구성.
+
+export function buildSemanticContext(
+  sqlSchemas:   string,
+  vocabulary?:  Record<string, VocabularyEntry>,
+  memberNames?: string[],
+): string {
+  const lines: string[] = [];
+
+  lines.push('## DB 스키마');
+  lines.push('');
+  lines.push(sqlSchemas.trim());
+  lines.push('');
+
+  if (vocabulary && Object.keys(vocabulary).length > 0) {
+    lines.push('## 용어 사전');
+    for (const [term, entry] of Object.entries(vocabulary)) {
+      const ctx = entry.context ? ` (${entry.context})` : '';
+      lines.push(`- "${term}" → ${entry.resolves_to} [${entry.type}${ctx}]`);
+    }
+    lines.push('');
+  }
+
+  if (memberNames?.length) {
+    lines.push(`## 팀원\n${memberNames.join(', ')}`);
+    lines.push('');
+  }
+
+  return lines.join('\n').trim();
 }

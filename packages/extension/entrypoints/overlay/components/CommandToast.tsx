@@ -87,11 +87,12 @@ interface Props {
   toast:     CommandToastEntry;
   onExecute: (id: string) => void;
   onDismiss: (id: string) => void;
+  onRetry?:  (id: string) => void;
 }
 
 const SUCCESS_DISMISS_MS = 2_000;
 
-export function CommandToast({ toast, onExecute, onDismiss }: Props) {
+export function CommandToast({ toast, onExecute, onDismiss, onRetry }: Props) {
   const meta    = COMMAND_META[toast.command.commandType];
   const summary = getCommandSummary(toast);
   const { status } = toast;
@@ -184,6 +185,15 @@ export function CommandToast({ toast, onExecute, onDismiss }: Props) {
 
       {status === 'error' && (
         <div className="flex gap-1.5 mt-0.5">
+          {onRetry && (
+            <button
+              onClick={() => onRetry(toast.id)}
+              className="flex-1 h-6 rounded-md text-[11px] font-medium text-white transition-colors"
+              style={{ backgroundColor: meta.color }}
+            >
+              다시 시도
+            </button>
+          )}
           <button
             onClick={() => onDismiss(toast.id)}
             className="flex-1 h-6 rounded-md text-[11px] font-medium text-[#37352f] hover:bg-[#f7f6f3] transition-colors border border-[#e9e9e7]"

@@ -1,6 +1,5 @@
 import { Worker } from 'bullmq';
 import { redisConnection, notifySession, sessionHasKnowledge, type NotionJobData } from './notionQueue.js';
-import { appendBlocks } from '../notion/pages.js';
 import { createDatabaseItem, createDataSourceItem, updateDatabaseItem } from '../notion/databases.js';
 import { notionFetch } from '../notion/client.js';
 import { createView, updateView } from '../notion/mcp-client.js';
@@ -58,19 +57,31 @@ export function startNotionWorker(): void {
             hour: '2-digit', minute: '2-digit',
           });
 
-          // 구분선 블록 append 후 Markdown API로 내용 삽입
-          await appendBlocks(pageId, [
-            { object: 'block', type: 'divider', divider: {} },
-          ]);
+          const sentinel = '<!-- meeting-end-marker -->';
+          const sectionContent = `### ${time}\n\n${markdown}`;
 
-          const sectionContent = `### ${section}  ${time}\n\n${markdown}`;
-          await notionFetch(`/pages/${pageId}/markdown`, {
-            method: 'PATCH',
-            body: JSON.stringify({
-              type: 'insert_content',
-              insert_content: { content: sectionContent },
-            }),
-          });
+          // sentinel 앞에 삽입 (기존 내용 보존)
+          try {
+            await notionFetch(`/pages/${pageId}/markdown`, {
+              method: 'PATCH',
+              body: JSON.stringify({
+                type: 'update_content',
+                update_content: {
+                  old_str: sentinel,
+                  new_str: `${sectionContent}\n\n${sentinel}`,
+                },
+              }),
+            });
+          } catch {
+            // sentinel 없으면 끝에 append
+            await notionFetch(`/pages/${pageId}/markdown`, {
+              method: 'PATCH',
+              body: JSON.stringify({
+                type: 'insert_content',
+                insert_content: { content: sectionContent },
+              }),
+            });
+          }
 
           return { pageId, section };
         }

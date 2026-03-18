@@ -212,7 +212,13 @@ ${features.join('\n')}
 - title은 반드시 포함
 - assignee, due_date, priority는 회의 대화에서 명시된 경우에만 설정; 언급되지 않았으면 필드 자체를 생략
 - 추측하여 채우지 마라 — "아마 담당자가 X일 것이다"라도 설정하지 않음
-- 회의를 끊는 확인 질문 금지 — 정보가 부족해도 즉시 실행${snapshotContext}`;
+- 회의를 끊는 확인 질문 금지 — 정보가 부족해도 즉시 실행
+
+**전사 기반 처리 규칙 (절대 위반 금지):**
+- 전사 텍스트에 명시적으로 언급된 항목만 처리하라
+- knowledge context나 스냅샷에 있는 기존 항목을 보고 추측하여 업데이트하거나 생성하지 마라
+- 전사에 없는 내용은 절대 만들지 마라 — update_kanban_status, add_action_item 모두 해당
+- 예: 전사에 "A 작업 완료됐어요"가 있어야만 A를 update; 없으면 knowledge에 A가 있어도 무시${snapshotContext}`;
 }
 
 // ── processTranscript: 실제 Notion 실행 포함 ────────────────────
@@ -298,6 +304,40 @@ export async function processTranscript(
 
     messages.push({ role: 'user', content: toolResults });
   }
+}
+
+// ── Knowledge 세션 전용: 도구 없는 순수 텍스트 요약 ─────────────
+
+export async function generateFinalSummary(
+  transcript:       string,
+  knowledgeContext: string,
+): Promise<string> {
+  const apiKey = process.env['ANTHROPIC_API_KEY'];
+  if (!apiKey) throw new Error('ANTHROPIC_API_KEY is required');
+
+  const client = new Anthropic({ apiKey });
+
+  const response = await client.messages.create({
+    model:      MODEL,
+    max_tokens: 2048,
+    system: `너는 회의록 요약 전문가다.
+아래 회의 전사를 분석하여 최종 요약을 작성하라.
+${knowledgeContext ? `\n워크스페이스 컨텍스트:\n${knowledgeContext}\n` : ''}
+규칙:
+- 주요 논의 사항, 결정 사항, 다음 단계를 포함
+- 전사에 명시적으로 언급된 내용만 포함
+- 전사에 없는 항목을 추측하여 만들지 마라
+- 마크다운 텍스트만 반환 (도구 호출 없음)
+- 한국어로 작성`,
+    messages: [{ role: 'user', content: transcript }],
+  });
+
+  const text = response.content
+    .filter((b): b is Anthropic.TextBlock => b.type === 'text')
+    .map((b) => b.text)
+    .join('');
+
+  return text;
 }
 
 // ── 하위 호환: PoC용 dry-run (Notion 미연동) ────────────────────
