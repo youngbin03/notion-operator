@@ -815,6 +815,24 @@ export class ItemIndex {
       }
     }
 
+    // title 폴백: prop이 "제목"/"이름"/"작업" 등 title 관련이면 item.title로 대체
+    if (raw == null && f.prop) {
+      const np = normalize(f.prop);
+      const titleHints = ['제목', '이름', '작업', 'title', 'name'];
+      if (titleHints.some((h) => normalize(h) === np)) {
+        // title type 속성을 직접 찾기
+        for (const key of Object.keys(item.searchMeta)) {
+          if (item.searchMeta[key]?.value === item.title && item.title) {
+            matchedProp = key; raw = item.properties[key]; meta = item.searchMeta[key]; break;
+          }
+        }
+        // 그래도 못 찾으면 item.title 직접 사용
+        if (raw == null && item.title) {
+          raw = item.title;
+        }
+      }
+    }
+
     const val  = raw ?? null;
     if (val === null) return f.op === 'not_equals';
 
@@ -860,8 +878,9 @@ export class ItemIndex {
           })) return true;
         }
         // 5. 퍼지 매칭 — STT 오류 보정 ("삼찬" ↔ "삼차", distance ≤ 1)
-        if (nfval.length >= 2 && fuzzySubstringMatch(nvalK, nfvalK, 1)) return true;
-        if (meta?.aliases) {
+        // 짧은 필터값(3자 이하)에서는 fuzzy를 적용하면 "1차"≈"3차"처럼 오매칭 → 4자 이상만
+        if (nfvalK.length >= 4 && fuzzySubstringMatch(nvalK, nfvalK, 1)) return true;
+        if (nfvalK.length >= 4 && meta?.aliases) {
           if (meta.aliases.some((a) => fuzzySubstringMatch(normalizeWithKoreanNums(a), nfvalK, 1))) return true;
         }
         return false;

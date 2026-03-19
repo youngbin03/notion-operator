@@ -143,8 +143,8 @@ export class CommandResolver {
   resolve(parsed: ParsedCommand): ResolvedCommand {
     const warnings: string[] = [];
 
-    // 1. targetDb 해결
-    const targetDb = parsed.targetDb
+    // 1. targetDb 해결 (query_sub_db는 subPage 내부 DB → _resolveSubPageDb에서 처리)
+    const targetDb = (parsed.targetDb && parsed.commandType !== 'query_sub_db')
       ? this._resolveDb(parsed.targetDb, warnings)
       : undefined;
 
@@ -164,16 +164,23 @@ export class CommandResolver {
       const otherFilters  = filters.filter((f) => f.prop !== titleProp && f.prop !== '제목');
 
       if (titleFilters.length >= 2) {
-        // 각 제목 필터를 개별 쿼리로 분리 (OR 조건)
-        const seen = new Set<string>();
-        const items: IndexedItem[] = [];
-        for (const tf of titleFilters) {
-          const hits = this.itemIndex.getByFilter(targetDb.name, [tf, ...otherFilters]);
-          for (const item of hits) {
-            if (!seen.has(item.pageId)) { seen.add(item.pageId); items.push(item); }
+        // 먼저 AND로 시도 (모든 title 필터를 동시 충족하는 항목)
+        const andItems = this.itemIndex.getByFilter(targetDb.name, [...titleFilters, ...otherFilters]);
+        if (andItems.length > 0) {
+          // AND 결과 있음 → 하나의 항목을 여러 필터로 지칭한 경우
+          targetItems = andItems;
+        } else {
+          // AND 결과 없음 → 각 필터가 별도 항목을 지칭 (OR 조건)
+          const seen = new Set<string>();
+          const items: IndexedItem[] = [];
+          for (const tf of titleFilters) {
+            const hits = this.itemIndex.getByFilter(targetDb.name, [tf, ...otherFilters]);
+            for (const item of hits) {
+              if (!seen.has(item.pageId)) { seen.add(item.pageId); items.push(item); }
+            }
           }
+          targetItems = items;
         }
-        targetItems = items;
       } else {
         targetItems = this.itemIndex.getByFilter(targetDb.name, filters);
       }
@@ -245,6 +252,14 @@ export class CommandResolver {
       }
     }
 
+    // 최종 결과 로그
+    console.log(
+      `[resolver] resolved: type=${result.commandType} db=${result.targetDb?.name ?? '-'} ` +
+      `items=${result.targetItems.length} filters=${JSON.stringify(result.filters.map(f => ({ prop: f.prop, value: f.value, op: f.op, semantic: f.semantic })))} ` +
+      `updates=${JSON.stringify(result.updates?.map(u => ({ prop: u.prop, value: u.value })) ?? [])} ` +
+      `warnings=${result.warnings.length > 0 ? result.warnings.join('; ') : 'none'}`,
+    );
+
     return result;
   }
 
@@ -312,6 +327,13 @@ export class CommandResolver {
     warnings:   string[],
   ): ResolvedFilter[] {
     return conditions.map((cond): ResolvedFilter => {
+      // ── 방어: prop이 DB명이면 title 속성으로 교체 ──────────────────────
+      if (cond.prop && this.semanticMap.databases[cond.prop] && dbName) {
+        const titleProp = this._getTitlePropName(dbName);
+        console.log(`[resolver] filter prop "${cond.prop}" → DB명과 일치, title 속성 "${titleProp}"으로 교체`);
+        cond = { ...cond, prop: titleProp };
+      }
+
       // ── temporal 필터 ─────────────────────────────────────────────────
       if (cond.temporal) {
         return { prop: cond.prop, temporal: cond.temporal };
@@ -565,9 +587,14 @@ export class CommandResolver {
     warnings: string[],
   ): PropertyUpdate[] {
     return updates.map((u): PropertyUpdate => {
-      const propMeta = dbName
+      let propMeta = dbName
         ? this.semanticMap.databases[dbName]?.properties[u.prop]
         : undefined;
+
+      // 방어: prop이 DB명이면 추론 — "상태"/"우선순위" 등 의미 기반 매칭
+      if (!propMeta && dbName) {
+        propMeta = this._inferUpdatePropMeta(u, dbName, warnings);
+      }
 
       if (propMeta?.role === 'assignee' || propMeta?.type === 'people') {
         const userId = this._resolvePersonValue(u.value, warnings);
@@ -579,8 +606,57 @@ export class CommandResolver {
         return { prop: u.prop, value: validated };
       }
 
+      // select 타입도 옵션 정규화 (공백 차이 등)
+      if (propMeta?.type === 'select' && dbName) {
+        const validated = this._validateStatusValue(u.value, dbName, warnings);
+        return { prop: u.prop, value: validated };
+      }
+
+      // propMeta 없지만 statusFlow에 매칭되는 값이면 상태 업데이트로 처리
+      if (!propMeta && dbName) {
+        const flow = this.semanticMap.databases[dbName]?.statusFlow;
+        if (flow) {
+          const allValues = [...flow.notStarted, ...flow.inProgress, ...flow.done];
+          const nv = norm(u.value);
+          const matched = allValues.find((v) => norm(v) === nv || norm(v).includes(nv) || nv.includes(norm(v)));
+          if (matched) {
+            return { prop: u.prop, value: matched };
+          }
+        }
+      }
+
       return u;
     });
+  }
+
+  /** prop이 인식 안 될 때 값 기반으로 속성 추론 */
+  private _inferUpdatePropMeta(
+    u:        PropertyUpdate,
+    dbName:   string,
+    warnings: string[],
+  ): { role: string; type: string } | undefined {
+    const dbInfo = this.semanticMap.databases[dbName];
+    if (!dbInfo) return undefined;
+
+    // 값이 statusFlow에 매칭되면 lifecycle 속성으로 추론
+    if (dbInfo.statusFlow) {
+      const allValues = [...dbInfo.statusFlow.notStarted, ...dbInfo.statusFlow.inProgress, ...dbInfo.statusFlow.done];
+      const nv = norm(u.value);
+      if (allValues.some((v) => norm(v) === nv || norm(v).includes(nv) || nv.includes(norm(v)))) {
+        // lifecycle 속성 찾기
+        const lifecycleProp = Object.entries(dbInfo.properties).find(([, p]) => p.role === 'lifecycle');
+        if (lifecycleProp) {
+          const correctProp = lifecycleProp[0];
+          if (u.prop !== correctProp) {
+            console.log(`[resolver] update prop "${u.prop}" → lifecycle 속성 "${correctProp}"으로 교체`);
+            u.prop = correctProp;
+          }
+          return { role: 'lifecycle', type: 'status' };
+        }
+      }
+    }
+
+    return undefined;
   }
 
   // ── 내부 헬퍼 ────────────────────────────────────────────────────

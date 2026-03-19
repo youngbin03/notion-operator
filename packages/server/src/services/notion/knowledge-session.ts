@@ -1,3 +1,4 @@
+import Anthropic from '@anthropic-ai/sdk';
 import { parsePageStructure, type PageStructure } from './schema-parser.js';
 import { generateSemanticMap, buildFallbackSemanticMap, type SemanticMap } from '../ai/semantic-mapper.js';
 import { getCachedSemanticMap, cacheSemanticMap, invalidateSemanticMap } from './semantic-cache.js';
@@ -447,7 +448,7 @@ export class KnowledgeSession {
 
         this.phaseCComplete = true;
         console.log(`[knowledge-session] Phase C 완료:`, index.stats());
-        this._drainPendingQueue();
+        // drain은 resolver 생성 후 (Promise.all 이후)에 실행
 
         // Phase C 완료 후 시맨틱 맵 페이지 저장 (enrichment + 항목 통계 포함)
         saveSemanticMapToNotion(parentPageId, resolvedMap, ps, index).catch((err) =>
@@ -463,6 +464,9 @@ export class KnowledgeSession {
     // ── CommandResolver ─────────────────────────────────────────────
     this.resolver = new CommandResolver(map, this.itemIndex!, this.teamMembers, this.pageStructure ?? undefined);
     console.log(`[knowledge-session] 초기화 완료 — resolver ready`);
+
+    // Phase C 완료 + resolver 생성 후 대기 명령 재실행
+    this._drainPendingQueue();
   }
 
   // ── 상태 조회 ────────────────────────────────────────────────────
@@ -540,6 +544,11 @@ export class KnowledgeSession {
         summary:     'KnowledgeSession 초기화 미완료 (resolver 없음)',
         error:       'resolver not ready',
       };
+    }
+
+    // query_sub_db + summary → 최근 회의록 fetch & 요약 (resolver 우회)
+    if (cmd.commandType === 'query_sub_db' && cmd.displayFormat === 'summary') {
+      return this._executeMeetingSummary(meetingPageId);
     }
 
     const resolved = this.resolver.resolve(cmd);
@@ -859,6 +868,22 @@ export class KnowledgeSession {
       };
     }
 
+    if (targetItems.length === 0) {
+      const filterDesc = cmd.filters.map((f) => `${f.prop}=${f.value ?? f.semantic ?? ''}`).join(', ');
+      return {
+        ok:          false,
+        commandType: 'update_properties',
+        summary:     `대상 항목을 찾을 수 없음 (DB: ${targetDb?.name ?? '-'}, 필터: ${filterDesc})`,
+        error:       'no matching items',
+      };
+    }
+
+    console.log(
+      `[executor] update_properties: ${targetItems.length}개 대상, ` +
+      `items=[${targetItems.map((i) => `${i.title}(${i.pageId.slice(0, 8)})`).join(', ')}], ` +
+      `updates=[${updates.map((u) => `${u.prop}=${u.value}`).join(', ')}]`,
+    );
+
     const dbName = targetDb?.name ?? (targetItems[0]?.dbName ?? '');
     const dbInfo = this.semanticMap?.databases[dbName];
 
@@ -869,7 +894,13 @@ export class KnowledgeSession {
       try {
         const restProps: Record<string, unknown> = {};
         for (const upd of updates) {
-          const propType     = dbInfo?.properties[upd.prop]?.type ?? 'rich_text';
+          // SemanticMap → PageStructure fallback (SemanticMap properties가 비어있을 수 있음)
+          const propType =
+            dbInfo?.properties[upd.prop]?.type
+            ?? this.pageStructure?.databases.find((d) => d.name === dbName)
+                ?.properties.find((p) => p.name === upd.prop)?.type
+            ?? 'rich_text';
+          console.log(`[executor] prop="${upd.prop}" type="${propType}" value="${upd.value}"`);
           restProps[upd.prop] = buildPropPayload(propType, upd.value);
         }
         await notionFetch(`/pages/${item.pageId}`, {
@@ -880,6 +911,7 @@ export class KnowledgeSession {
         for (const upd of updates) item.properties[upd.prop] = upd.value;
         successCount++;
       } catch (err) {
+        console.error(`[executor] update_properties 실패 - ${item.title}:`, String(err));
         errors.push(`${item.title}: ${String(err)}`);
       }
     }
@@ -888,37 +920,10 @@ export class KnowledgeSession {
 
     const changeDesc = (updates ?? []).map((u) => `${u.prop}: ${u.value}`).join(', ');
 
-    // ── 마지막 표시된 테이블 자동 갱신 ────────────────────────────────
-    // 변경된 항목이 마지막 표시 쿼리에 포함된 경우, 테이블 교체 시도
-    const lastQ = this.lastDisplayedQuery;
-    let tableRefreshed = false;
-
-    if (lastQ && lastQ.meetingPageId === meetingPageId && successCount > 0) {
-      const affectedPageIds = new Set(targetItems.map((i) => i.pageId));
-      // 마지막 쿼리를 재실행해서 최신 데이터로 테이블 재생성
-      const freshItems = this.itemIndex!.getByFilter(lastQ.dbName, lastQ.filters);
-      const freshBody  = formatItemsMarkdown(freshItems, lastQ.format);
-
-      // 갱신 시각 + 변경 내역 추가
-      const refreshNote = `_✏️ ${nowKR()} 업데이트 반영 — ${changeDesc}_`;
-      const freshHeadingMatch = lastQ.markdown.match(/^### \[.*?\] 조회:.*/m);
-      const freshHeading = freshHeadingMatch?.[0] ?? `### 조회: ${lastQ.dbName}`;
-      const freshCount   = `_총 ${freshItems.length}개 항목_`;
-      const freshMarkdown = [freshHeading, freshCount, refreshNote, '', freshBody].join('\n');
-
-      // Notion API로 기존 섹션 교체
-      tableRefreshed = await replaceSectionMarkdown(meetingPageId, lastQ.markdown, freshMarkdown);
-      if (tableRefreshed) {
-        this.lastDisplayedQuery = { ...lastQ, markdown: freshMarkdown, timestamp: Date.now() };
-        console.log(`[knowledge-session] 테이블 갱신 완료: ${lastQ.dbName} (${freshItems.length}개)`);
-      }
-    }
-
-    // 테이블 교체 실패 또는 관련 없는 경우 → 간결한 알림만 추가
-    if (!tableRefreshed) {
-      const line = `> ✏️ [${nowKR()}] ${targetItems.map((i) => i.title).join(', ')}: ${changeDesc}`;
-      await appendToLiveSection(meetingPageId, line);
-    }
+    // 변경 내역 노트 append
+    // (Notion markdown update_content API는 이모지 정규화로 old_str 불일치 발생 → 교체 불안정)
+    const line = `> ✏️ [${nowKR()}] ${targetItems.map((i) => i.title).join(', ')}: ${changeDesc}`;
+    await appendToLiveSection(meetingPageId, line);
 
     const result: SessionExecutionResult = {
       ok:          errors.length === 0,
@@ -1080,6 +1085,90 @@ export class KnowledgeSession {
     // commandType만 원복해서 _queryAndDisplay 재사용
     const result = await this._queryAndDisplay(cmd, meetingPageId);
     return { ...result, commandType: 'query_sub_db' };
+  }
+
+  // ── 9. 최근 회의록 요약 ────────────────────────────────────────────
+
+  private async _executeMeetingSummary(meetingPageId: string): Promise<SessionExecutionResult> {
+    if (!this.itemIndex) {
+      return { ok: false, commandType: 'query_sub_db', summary: '아이템 인덱스 없음', error: 'no index' };
+    }
+
+    // 회의록 전체 항목 조회 (현재 세션 회의록 제외 — 방금 생성된 빈 페이지)
+    const items = this.itemIndex.getByFilter('회의록', [])
+      .filter(item => item.pageId !== meetingPageId);
+    if (items.length === 0) {
+      return { ok: false, commandType: 'query_sub_db', summary: '회의록 항목 없음', error: 'no items' };
+    }
+
+    // 날짜 속성 내림차순 정렬 → 가장 최근 1건
+    const DATE_PROPS = ['날짜', '일자', '회의일', '일시', '시작일', 'Date'];
+    const sorted = [...items].sort((a, b) => {
+      for (const p of DATE_PROPS) {
+        const da = String(a.properties[p] ?? '');
+        const db = String(b.properties[p] ?? '');
+        if (da || db) return db.localeCompare(da);
+      }
+      return 0;
+    });
+    const target = sorted[0];
+    if (!target) return { ok: false, commandType: 'query_sub_db', summary: '회의록 항목 없음', error: 'no items' };
+
+    console.log(`[knowledge-session] 회의록 요약 대상: "${target.title}" (${target.pageId.slice(0, 8)})`);
+
+    // 페이지 블록 텍스트 추출
+    let pageText = '';
+    try {
+      const res = await notionFetch(`/blocks/${target.pageId}/children?page_size=100`) as { results: unknown[] };
+      const textTypes = new Set(['paragraph','heading_1','heading_2','heading_3','bulleted_list_item','numbered_list_item','quote','callout']);
+      const lines: string[] = [];
+      for (const block of (res.results ?? [])) {
+        const b    = block as Record<string, unknown>;
+        const type = b['type'] as string | undefined;
+        if (!type || !textTypes.has(type)) continue;
+        const content  = b[type] as Record<string, unknown> | undefined;
+        const richText = (content?.['rich_text'] as Array<Record<string, unknown>> | undefined) ?? [];
+        const text     = richText.map((rt) => String((rt['plain_text'] as string | undefined) ?? '')).join('');
+        if (text.trim()) lines.push(type.startsWith('heading') ? `### ${text}` : text);
+      }
+      pageText = lines.join('\n');
+    } catch (err) {
+      return { ok: false, commandType: 'query_sub_db', summary: '페이지 내용 조회 실패', error: String(err) };
+    }
+
+    if (!pageText.trim()) {
+      return { ok: true, commandType: 'query_sub_db', summary: `${target.title} — 내용 없음` };
+    }
+
+    // Haiku 요약
+    const client = new Anthropic({ apiKey: process.env['ANTHROPIC_API_KEY']! });
+    const haiku   = await client.messages.create({
+      model:      'claude-haiku-4-5-20251001',
+      max_tokens: 512,
+      messages: [{
+        role:    'user',
+        content: `다음 회의록을 3~5줄로 간결하게 요약해줘. 핵심 결정사항과 다음 액션 위주로.\n\n제목: ${target.title}\n\n${pageText.slice(0, 3_000)}`,
+      }],
+    });
+    const summaryText = haiku.content
+      .filter((b): b is Anthropic.TextBlock => b.type === 'text')
+      .map((b) => b.text).join('');
+
+    // 회의록 페이지에 요약 append
+    const markdown = `\n**[지난 회의 요약] ${target.title}**\n${summaryText}\n`;
+    try {
+      await appendToLiveSection(meetingPageId, markdown);
+    } catch (err) {
+      console.warn('[knowledge-session] 요약 append 실패:', String(err));
+    }
+
+    return {
+      ok:          true,
+      commandType: 'query_sub_db',
+      summary:     `[${target.title}] 요약 완료`,
+      detail:      summaryText,
+      markdown,
+    };
   }
 
 }

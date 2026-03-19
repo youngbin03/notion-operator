@@ -64,10 +64,12 @@ ${vocabLines.length > 0 ? `\n## 용어 사전\n${vocabLines.join('\n')}` : ''}${
 ## 분류 규칙 (중요!)
 1. "보여줘/정리해줘/뽑아줘/조회" + DB명 또는 필터 조건 → query_and_display
 2. "보여줘/가져와" + 특정 페이지명(DB가 아닌 문서) → fetch_page
-3. "지난 회의/이전 회의/저번 회의" + 조회 → query_sub_db (targetPage="회의록", targetDb 추론)
-4. fetch_page는 DB 필터 없이 페이지 본문을 통째로 가져올 때만 사용
-5. query_and_display는 DB 속성으로 필터링하여 항목 목록을 조회할 때 사용
-6. 키워드만으로 판단하지 말고, 대상이 DB인지 페이지인지를 기준으로 분류
+3. "지난/이전/저번 회의" + "요약/내용/뭐했어/알려줘" → query_sub_db, targetDb="회의록", displayFormat="summary", limit=1, sortBy="date_desc"
+   ※ 이 경우 filters는 빈 배열 []로 두어라. 서버가 날짜 정렬로 처리한다. date_range 필터 절대 추가 금지.
+4. "회의록 보여줘/목록/조회" (단순 목록, 요약 의도 없음) → query_and_display, targetDb="회의록", displayFormat="table"
+5. fetch_page는 DB 필터 없이 페이지 본문을 통째로 가져올 때만 사용
+6. query_and_display는 DB 속성으로 필터링하여 항목 목록을 조회할 때 사용
+7. 키워드만으로 판단하지 말고, 대상이 DB인지 페이지인지를 기준으로 분류
 
 ## 중요
 항목의 정확한 이름을 출력할 필요 없다.
@@ -113,6 +115,8 @@ ${vocabLines.length > 0 ? `\n## 용어 사전\n${vocabLines.join('\n')}` : ''}${
   "scope": { "sprint": "스프린트 키워드" },
   "groupBy": "속성명",
   "displayFormat": "table|list|summary (기본값: table — 항목 목록 조회 시 항상 table 사용)",
+  "limit": 1,
+  "sortBy": "date_desc|date_asc",
   "targetQuery": "검색어",
   "confidence": 0.0~1.0,
   "ambiguous": false,
@@ -219,9 +223,39 @@ ${vocabLines.length > 0 ? `\n## 용어 사전\n${vocabLines.join('\n')}` : ''}${
 입력: "지난 회의 내용 요약해줘"
 출력: {
   "commandType": "query_sub_db",
-  "targetPage": "회의록",
   "targetDb": "회의록",
-  "confidence": 0.85, "ambiguous": false
+  "displayFormat": "summary",
+  "limit": 1,
+  "sortBy": "date_desc",
+  "confidence": 0.9, "ambiguous": false
+}
+
+입력: "저번 회의 뭐했어"
+출력: {
+  "commandType": "query_sub_db",
+  "targetDb": "회의록",
+  "displayFormat": "summary",
+  "limit": 1,
+  "sortBy": "date_desc",
+  "confidence": 0.9, "ambiguous": false
+}
+
+입력: "이전 회의 내용 알려줘"
+출력: {
+  "commandType": "query_sub_db",
+  "targetDb": "회의록",
+  "displayFormat": "summary",
+  "limit": 1,
+  "sortBy": "date_desc",
+  "confidence": 0.9, "ambiguous": false
+}
+
+입력: "회의록 목록 보여줘"
+출력: {
+  "commandType": "query_and_display",
+  "targetDb": "회의록",
+  "displayFormat": "table",
+  "confidence": 0.9, "ambiguous": false
 }`;
 }
 
@@ -371,6 +405,8 @@ function normalizeSemanticOutput(raw: Record<string, unknown>): ParsedCommand {
   if (raw['defaultProperties'] && typeof raw['defaultProperties'] === 'object') {
     result.defaultProperties = raw['defaultProperties'] as Record<string, string>;
   }
+  if (typeof raw['limit']  === 'number') result.limit  = raw['limit'];
+  if (typeof raw['sortBy'] === 'string')  result.sortBy = raw['sortBy'];
 
   return result;
 }

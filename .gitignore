@@ -31,3 +31,15 @@ packages/extension/dist/
 
 # pnpm
 .pnpm-debug.log*
+
+# Redis dump
+dump.rdb
+
+# Claude AI
+.claude/
+
+# WXT extension cache
+.wxt/
+
+# Test/debug files
+packages/server/src/test-*.ts

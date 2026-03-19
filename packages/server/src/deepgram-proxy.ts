@@ -15,7 +15,7 @@ import { FOOTER_SENTINEL, BANNER_RECORDING, ATTENDEE_PLACEHOLDER } from './const
 import { parsePageStructure } from './services/notion/schema-parser.js';
 import { generateSemanticMap, buildFallbackSemanticMap } from './services/ai/semantic-mapper.js';
 import { getCachedSemanticMap, cacheSemanticMap } from './services/notion/semantic-cache.js';
-import { saveSemanticMapToNotion, hashStructure } from './services/notion/semantic-page.js';
+import { hashStructure } from './services/notion/semantic-page.js';
 import { registerPrefetch, unregisterPrefetch, cachePrefetchStructure } from './services/notion/prefetch-registry.js';
 import { notionFetch } from './services/notion/client.js';
 import { MeetingEventType } from './services/ai/classifier.js';
@@ -99,10 +99,8 @@ async function prefetchSemanticMap(parentPageId: string): Promise<void> {
   map._structureHash = hashStructure(structure);
   await cacheSemanticMap(parentPageId, map);
 
-  // Notion 페이지 저장 — fire-and-forget
-  saveSemanticMapToNotion(parentPageId, map, structure).catch((err) =>
-    console.warn('[proxy/prefetch] Notion 저장 실패 (non-critical):', String(err)),
-  );
+  // Notion 페이지 저장은 Phase C (knowledge-session)에서 itemIndex와 함께 수행
+  // prefetch에서 저장하면 timeline/stale/recent 통계가 누락된 불완전한 페이지가 생성됨
 
   console.log(
     `[proxy/prefetch] 완료: ${parentPageId} ` +

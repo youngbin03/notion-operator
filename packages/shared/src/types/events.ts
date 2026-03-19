@@ -54,6 +54,8 @@ export interface ParsedCommand {
   scope?:             Record<string, string>;
   groupBy?:           string;
   displayFormat?:     'table' | 'list' | 'summary';
+  limit?:             number;
+  sortBy?:            string;
   resetStatus?:       string;
   defaultProperties?: Record<string, string>;
   targetQuery?:       string;

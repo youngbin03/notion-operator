@@ -117,15 +117,29 @@ export class TranscriptBuffer {
 
     // ── 명령 감지: 실시간 per-segment ────────────────────────────
     if (this.onVoiceCommand && checkCommandKeyword(text, this.knowledge, this.semanticMap)) {
+      // 같은 화자의 직전 세그먼트(2초 이내)를 앞에 붙여 컨텍스트 보강
+      // "신영빈한테할당된" (seg1) + "백로그보여줘" (seg2, keyword hit) → 합쳐서 전달
+      const recentPrefix = this.segments
+        .filter((s) =>
+          s.speaker === speaker &&
+          s.timestamp < timestamp &&
+          timestamp - s.timestamp < 2_000 &&
+          s.text !== text &&
+          !this.commandClaimedTimestamps.has(s.timestamp),
+        )
+        .slice(-1)
+        .map((s) => s.text)
+        .join(' ');
+      const commandText = recentPrefix ? `${recentPrefix} ${text}` : text;
+
       if (this.knowledge || this.semanticMap) {
-        // knowledge 또는 semanticMap 세션: 이 세그먼트는 명령으로 처리 → classifier 제외
         this.commandClaimedTimestamps.add(timestamp);
         setTimeout(
           () => this.commandClaimedTimestamps.delete(timestamp),
           CONTEXT_WINDOW_MS,
         );
       }
-      this.runCommandDetection(text).catch(console.error);
+      this.runCommandDetection(commandText).catch(console.error);
     }
   }
 
@@ -241,7 +255,7 @@ export class TranscriptBuffer {
           text:             contextText,
           knowledgeContext: this.knowledge ? buildKnowledgeContext(this.knowledge) : '',
         });
-    console.log(`[buffer] command parsed: ${parsed.commandType} (conf=${parsed.confidence.toFixed(2)}) db=${parsed.targetDb ?? '-'} filters=${JSON.stringify(parsed.filterConditions?.map(f => ({ prop: f.prop, op: f.op, value: f.value, semantic: f.semantic })) ?? [])} format=${parsed.displayFormat ?? 'default'}`);
+    console.log(`[buffer] command parsed: ${parsed.commandType} (conf=${parsed.confidence.toFixed(2)}) db=${parsed.targetDb ?? '-'} filters=${JSON.stringify(parsed.filterConditions?.map(f => ({ prop: f.prop, op: f.op, value: f.value, semantic: f.semantic })) ?? [])} updates=${JSON.stringify(parsed.updates ?? [])} format=${parsed.displayFormat ?? 'default'}`);
 
     // confidence 0.5 미만이면 신뢰도 부족 → 실행 안 함
     if (parsed.confidence < 0.5) {

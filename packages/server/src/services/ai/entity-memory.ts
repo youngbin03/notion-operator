@@ -104,10 +104,16 @@ export async function extractEntities(summaryText: string): Promise<EntityEvent[
       messages:   [{ role: 'user', content: summaryText }],
     });
 
-    const text = response.content
+    let text = response.content
       .filter((b): b is Anthropic.TextBlock => b.type === 'text')
       .map((b) => b.text)
-      .join('');
+      .join('')
+      .trim();
+
+    // Haiku가 ```json 코드블록으로 감쌀 수 있음 → 제거
+    if (text.startsWith('```')) {
+      text = text.replace(/^```(?:json)?\s*/, '').replace(/\s*```$/, '');
+    }
 
     const parsed = JSON.parse(text);
     if (!Array.isArray(parsed)) return [];

@@ -6,6 +6,7 @@ import meetings from './routes/meetings.js';
 import auth from './routes/auth.js';
 import workspace from './routes/workspace.js';
 import events from './routes/events.js';
+import commands from './routes/commands.js';
 import { authMiddleware } from './middleware/auth.js';
 import { startNotionWorker } from './services/queue/worker.js';
 import { initMcpClient, closeMcpClient } from './services/notion/mcp-client.js';
@@ -26,6 +27,7 @@ app.use('/api/events/*', authMiddleware);
 app.route('/api/meetings', meetings);
 app.route('/api/workspace', workspace);
 app.route('/api/events', events);
+app.route('/api/commands', commands);
 
 app.get('/', (c) => {
   return c.json({ ok: true, message: 'notion-ai server' });
