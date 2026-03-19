@@ -2,7 +2,7 @@ import { parsePageStructure, type PageStructure } from './schema-parser.js';
 import { generateSemanticMap, buildFallbackSemanticMap, type SemanticMap } from '../ai/semantic-mapper.js';
 import { getCachedSemanticMap, cacheSemanticMap, invalidateSemanticMap } from './semantic-cache.js';
 import { saveSemanticMapToNotion, hashStructure } from './semantic-page.js';
-import { waitForPrefetch } from './prefetch-registry.js';
+import { waitForPrefetch, takePrefetchStructure } from './prefetch-registry.js';
 import { FOOTER_SENTINEL } from '../../constants.js';
 import { ItemIndex, type IndexedItem } from './item-index.js';
 import { CommandResolver, type ResolvedCommand } from '../ai/command-resolver.js';
@@ -19,6 +19,25 @@ function nowKR(): string {
 
 async function appendToLiveSection(pageId: string, content: string): Promise<void> {
   await appendPageMarkdown(pageId, content, FOOTER_SENTINEL);
+}
+
+/** 기존 마크다운 섹션을 새 내용으로 교체 (update_content API) */
+async function replaceSectionMarkdown(pageId: string, oldStr: string, newStr: string): Promise<boolean> {
+  try {
+    await notionFetch(`/pages/${pageId}/markdown`, {
+      method: 'PATCH',
+      body: JSON.stringify({
+        type: 'update_content',
+        update_content: {
+          content_updates: [{ old_str: oldStr, new_str: newStr }],
+        },
+      }),
+    });
+    return true;
+  } catch (err) {
+    console.warn(`[knowledge-session] 섹션 교체 실패 (폴백: append):`, String(err));
+    return false;
+  }
 }
 
 // ── 공개 타입 ─────────────────────────────────────────────────────
@@ -90,20 +109,48 @@ function formatItemsMarkdown(
     return [...counts.entries()].map(([k, v]) => `- ${k}: ${v}개`).join('\n');
   }
 
-  // table: title column + up to 3 non-null property columns
-  const sample   = items[0];
-  const propCols = sample
-    ? Object.keys(sample.properties)
-        .filter((k) => sample.properties[k] !== null)
-        .slice(0, 3)
-    : [];
-  const cols   = ['제목', ...propCols];
+  // table: title column + up to 4 non-title property columns + temporal hint
+  // 전체 아이템에서 가장 자주 값이 있는 속성을 우선 선택
+  const propFreq = new Map<string, number>();
+  for (const item of items) {
+    for (const [key, val] of Object.entries(item.properties)) {
+      if (val !== null && key !== item.title) {
+        propFreq.set(key, (propFreq.get(key) ?? 0) + 1);
+      }
+    }
+  }
+  // title 타입 속성 제외 (이미 제목 열에 표시), 빈도 내림차순 정렬
+  const sample = items[0];
+  const propCols = [...propFreq.entries()]
+    .filter(([k]) => {
+      // 제목과 동일한 값을 가진 속성은 제외
+      if (sample && sample.properties[k] === sample.title) return false;
+      return true;
+    })
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 4)
+    .map(([k]) => k);
+
+  // temporal 힌트 열 추가 여부: 하나라도 temporal 정보가 있으면 추가
+  const hasTemporalData = items.some((i) => i.temporal);
+
+  const cols   = ['제목', ...propCols, ...(hasTemporalData ? ['비고'] : [])];
   const header = '| ' + cols.join(' | ') + ' |';
   const sep    = '| ' + cols.map(() => '---').join(' | ') + ' |';
   const rows   = items.map((item) => {
+    // temporal 힌트 생성
+    const hints: string[] = [];
+    if (item.temporal) {
+      if (item.temporal.isStale)  hints.push(`⚠️ ${item.temporal.ageInDays}일째`);
+      else if (item.temporal.isRecent) hints.push('🆕 최근');
+      if (item.temporal.carryoverCount > 1) hints.push(`🔄 ${item.temporal.carryoverCount}회 이월`);
+    }
+    const hintStr = hints.join(' ');
+
     const cells = [
       item.title,
       ...propCols.map((p) => item.properties[p] ?? ''),
+      ...(hasTemporalData ? [hintStr] : []),
     ];
     return '| ' + cells.join(' | ') + ' |';
   });
@@ -142,6 +189,16 @@ function commandNeedsItems(type: string): boolean {
   return ['query_and_display', 'move_items', 'update_properties', 'summarize', 'fetch_page', 'query_sub_db'].includes(type);
 }
 
+/** 마지막 표시된 쿼리 결과 추적 (테이블 업데이트용) */
+interface LastDisplayedQuery {
+  meetingPageId: string;
+  markdown:      string;     // 전체 섹션 마크다운 (heading + count + table)
+  dbName:        string;
+  filters:       import('./item-index.js').ResolvedFilter[];
+  format:        'table' | 'list' | 'summary';
+  timestamp:     number;
+}
+
 export class KnowledgeSession {
   private semanticMap:     SemanticMap | null     = null;
   private pageStructure:   PageStructure | null   = null;
@@ -150,6 +207,8 @@ export class KnowledgeSession {
   private teamMembers:     TeamMember[]            = [];
   /** dbName → actual Notion database UUID (for page creation) */
   private dbIdMap:         Map<string, string>     = new Map();
+  /** 마지막 표시된 쿼리 (업데이트 시 테이블 교체용) */
+  private lastDisplayedQuery: LastDisplayedQuery | null = null;
 
   // ── 대기 큐 ──────────────────────────────────────────────────────
   private phaseCComplete:  boolean                 = false;
@@ -174,7 +233,11 @@ export class KnowledgeSession {
   ): Promise<void> {
     // ── Phase A ────────────────────────────────────────────────────
     console.log(`[knowledge-session] Phase A 시작 (${parentPageId})`);
-    const ps = await parsePageStructure(parentPageId);
+    const prefetched = takePrefetchStructure(parentPageId);
+    if (prefetched) {
+      console.log(`[knowledge-session] Phase A: prefetch 캐시 재사용`);
+    }
+    const ps = prefetched ?? await parsePageStructure(parentPageId);
     this.pageStructure = ps;
     buffer.setPageStructure(ps);
 
@@ -226,15 +289,43 @@ export class KnowledgeSession {
       cacheSemanticMap(parentPageId, generated).catch((err) =>
         console.warn('[knowledge-session] 캐시 저장 실패 (non-critical):', String(err)),
       );
-      saveSemanticMapToNotion(parentPageId, generated, ps).catch((err) =>
-        console.warn('[knowledge-session] Notion 맵 저장 실패 (non-critical):', String(err)),
-      );
+      // Notion 시맨틱 맵 페이지 저장은 enrichment 후로 이동 (statusFlow 반영 위해)
       map = generated;
     }
 
     const fromCache = cached !== null && map === cached;
     // map은 위 분기에서 반드시 할당됨 (null 불가)
     const resolvedMap = map!;
+
+    // PageStructure의 status 그룹으로 statusFlow 보강
+    // Phase A의 Notion API groups가 ground truth — AI가 생성한 빈 배열을 항상 덮어씀
+    for (const db of ps.databases) {
+      const dbEntry = resolvedMap.databases[db.name];
+      if (!dbEntry) continue;
+      const statusProp = db.properties.find((p) => p.groups);
+      if (!statusProp?.groups) continue;
+
+      const phaseAFlow = {
+        notStarted: statusProp.groups.to_do,
+        inProgress: statusProp.groups.in_progress,
+        done:       statusProp.groups.complete,
+      };
+
+      // AI가 생성한 statusFlow가 비어있거나 없으면 Phase A로 덮어씀
+      const existing = dbEntry.statusFlow;
+      const isEmptyFlow = !existing ||
+        (existing.notStarted.length === 0 && existing.inProgress.length === 0 && existing.done.length === 0);
+
+      if (isEmptyFlow) {
+        dbEntry.statusFlow = phaseAFlow;
+        console.log(
+          `[knowledge-session] statusFlow 보강: "${db.name}" → ` +
+          `notStarted=[${phaseAFlow.notStarted.join(',')}], ` +
+          `inProgress=[${phaseAFlow.inProgress.join(',')}], ` +
+          `done=[${phaseAFlow.done.join(',')}]`,
+        );
+      }
+    }
 
     this.semanticMap  = resolvedMap;
     buffer.setSemanticMap(resolvedMap); // resolves knowledgeReadyPromise with null
@@ -244,6 +335,17 @@ export class KnowledgeSession {
       `어휘 ${Object.keys(resolvedMap.vocabulary).length}개, ` +
       `팀원 ${Object.keys(resolvedMap.members).length}명`,
     );
+
+    // 시맨틱 맵 페이지 저장은 Phase C 완료 후로 연기 (항목 통계 포함)
+
+    // SemanticMap members를 먼저 teamMembers에 반영 (ATTENDEE 감지 즉시 활용)
+    const mapMembers: TeamMember[] = Object.entries(resolvedMap.members).map(([name]) => ({
+      userId: '', name,
+    }));
+    if (mapMembers.length > 0) {
+      this.teamMembers = mapMembers;
+      console.log(`[knowledge-session] 팀원 조기 로드 (semanticMap): ${mapMembers.length}명`);
+    }
 
     // ── 팀원 조회 (Phase C와 병렬) ─────────────────────────────────
     const [, members] = await Promise.all([
@@ -286,6 +388,11 @@ export class KnowledgeSession {
         this.phaseCComplete = true;
         console.log(`[knowledge-session] Phase C 완료:`, index.stats());
         this._drainPendingQueue();
+
+        // Phase C 완료 후 시맨틱 맵 페이지 저장 (enrichment + 항목 통계 포함)
+        saveSemanticMapToNotion(parentPageId, resolvedMap, ps, index).catch((err) =>
+          console.warn('[knowledge-session] Notion 맵 저장 실패 (non-critical):', String(err)),
+        );
       })(),
 
       fetchWorkspaceUsers().catch(() => [] as TeamMember[]),
@@ -483,6 +590,18 @@ export class KnowledgeSession {
     const markdown = [heading, countStr, '', body].join('\n');
 
     await appendToLiveSection(meetingPageId, markdown);
+
+    // 마지막 표시된 쿼리 추적 (업데이트 시 테이블 교체용)
+    if (targetDb) {
+      this.lastDisplayedQuery = {
+        meetingPageId,
+        markdown,
+        dbName:    targetDb.name,
+        filters,
+        format,
+        timestamp: Date.now(),
+      };
+    }
 
     const result: SessionExecutionResult = {
       ok:          true,
@@ -698,11 +817,38 @@ export class KnowledgeSession {
     const summary = `${targetItems.length}개 항목 속성 변경 (성공: ${successCount}개)`;
 
     const changeDesc = (updates ?? []).map((u) => `${u.prop}: ${u.value}`).join(', ');
-    const lines = [
-      `### [${nowKR()}] ✏️ 업데이트`,
-      ...targetItems.map((i) => `- ${i.title}: ${changeDesc}`),
-    ];
-    await appendToLiveSection(meetingPageId, lines.join('\n'));
+
+    // ── 마지막 표시된 테이블 자동 갱신 ────────────────────────────────
+    // 변경된 항목이 마지막 표시 쿼리에 포함된 경우, 테이블 교체 시도
+    const lastQ = this.lastDisplayedQuery;
+    let tableRefreshed = false;
+
+    if (lastQ && lastQ.meetingPageId === meetingPageId && successCount > 0) {
+      const affectedPageIds = new Set(targetItems.map((i) => i.pageId));
+      // 마지막 쿼리를 재실행해서 최신 데이터로 테이블 재생성
+      const freshItems = this.itemIndex!.getByFilter(lastQ.dbName, lastQ.filters);
+      const freshBody  = formatItemsMarkdown(freshItems, lastQ.format);
+
+      // 갱신 시각 + 변경 내역 추가
+      const refreshNote = `_✏️ ${nowKR()} 업데이트 반영 — ${changeDesc}_`;
+      const freshHeadingMatch = lastQ.markdown.match(/^### \[.*?\] 조회:.*/m);
+      const freshHeading = freshHeadingMatch?.[0] ?? `### 조회: ${lastQ.dbName}`;
+      const freshCount   = `_총 ${freshItems.length}개 항목_`;
+      const freshMarkdown = [freshHeading, freshCount, refreshNote, '', freshBody].join('\n');
+
+      // Notion API로 기존 섹션 교체
+      tableRefreshed = await replaceSectionMarkdown(meetingPageId, lastQ.markdown, freshMarkdown);
+      if (tableRefreshed) {
+        this.lastDisplayedQuery = { ...lastQ, markdown: freshMarkdown, timestamp: Date.now() };
+        console.log(`[knowledge-session] 테이블 갱신 완료: ${lastQ.dbName} (${freshItems.length}개)`);
+      }
+    }
+
+    // 테이블 교체 실패 또는 관련 없는 경우 → 간결한 알림만 추가
+    if (!tableRefreshed) {
+      const line = `> ✏️ [${nowKR()}] ${targetItems.map((i) => i.title).join(', ')}: ${changeDesc}`;
+      await appendToLiveSection(meetingPageId, line);
+    }
 
     const result: SessionExecutionResult = {
       ok:          errors.length === 0,
@@ -742,6 +888,21 @@ export class KnowledgeSession {
         for (const [k, v] of counts.entries()) {
           lines.push(`- ${k}: ${v}개`);
         }
+      }
+
+      // temporal 통계 추가
+      const staleItems  = targetItems.filter((i) => i.temporal?.isStale);
+      const recentItems = targetItems.filter((i) => i.temporal?.isRecent);
+      if (staleItems.length > 0) {
+        lines.push('', `⚠️ **주의**: ${staleItems.length}건이 정체 중`);
+        for (const item of staleItems.slice(0, 3)) {
+          const status = item.properties['상태'] ?? '';
+          lines.push(`- ${item.title} (${item.temporal!.ageInDays}일째 ${status})`);
+        }
+        if (staleItems.length > 3) lines.push(`- _외 ${staleItems.length - 3}건_`);
+      }
+      if (recentItems.length > 0) {
+        lines.push(``, `🆕 최근 3일 내 추가: ${recentItems.length}건`);
       }
     }
 

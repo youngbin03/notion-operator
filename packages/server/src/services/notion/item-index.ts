@@ -16,6 +16,25 @@ export interface PropertySearchMeta {
   aliases:   string[];
 }
 
+/** 시간 기반 메타데이터 (인덱싱 시 계산) */
+export interface TemporalMeta {
+  createdAt:         string;   // ISO date (YYYY-MM-DD)
+  lastEditedAt:      string;   // ISO date (YYYY-MM-DD)
+  ageInDays:         number;   // 생성 후 경과일
+  lastEditedDaysAgo: number;   // 마지막 수정 후 경과일
+  isStale:           boolean;  // not_started & age>14 | in_progress & lastEdited>7
+  isRecent:          boolean;  // ageInDays ≤ 3
+  carryoverCount:    number;   // 이월 추정 횟수 (2주 스프린트 기준)
+}
+
+/** 엔티티 관계 (인덱싱 시 추출) */
+export interface EntityRelation {
+  property:     string;   // 관계 속성명 (예: "🚀 Sprint Board")
+  targetDbName: string;   // 대상 DB명 (예: "스프린트")
+  targetPageId: string;   // 대상 항목 pageId
+  targetTitle:  string;   // 대상 항목 제목 (예: "아지토 스프린트 3차")
+}
+
 export interface IndexedItem {
   pageId:          string;
   title:           string;
@@ -26,6 +45,10 @@ export interface IndexedItem {
   properties:      Record<string, string | null>;
   /** 속성별 검색 메타데이터 (별칭, semantic 등) */
   searchMeta:      Record<string, PropertySearchMeta>;
+  /** 시간 기반 메타 (생성일, 수정일, 경과일, stale/recent 등) */
+  temporal?:       TemporalMeta;
+  /** 엔티티 관계 (relation 속성에서 추출) */
+  relations:       EntityRelation[];
 }
 
 export interface ResolvedFilter {
@@ -37,14 +60,18 @@ export interface ResolvedFilter {
   semantic?: 'not_done' | 'done' | 'in_progress' | 'not_started';
   /** 날짜 범위 필터 (ISO YYYY-MM-DD) — CommandResolver가 상대 키워드를 변환해 주입 */
   dateRange?: { from?: string; to?: string };
+  /** 시간 기반 필터: TemporalMeta 활용 */
+  temporal?: 'stale' | 'recent' | 'old';
 }
 
 // ── 내부 raw 타입 ─────────────────────────────────────────────────
 
 type RawPage = {
-  id:          string;
-  in_trash?:   boolean;
-  properties?: Record<string, Record<string, unknown>>;
+  id:               string;
+  in_trash?:        boolean;
+  created_time?:    string;   // ISO 8601
+  last_edited_time?: string;  // ISO 8601
+  properties?:      Record<string, Record<string, unknown>>;
 };
 
 type QueryResponse = {
@@ -61,6 +88,19 @@ function normalize(text: string): string {
     .toLowerCase()
     .replace(/\s+/g, '')
     .replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+/**
+ * 한글 숫자를 아라비아 숫자로 변환한 정규화 문자열 반환.
+ * "아지토스프린트삼" → "아지토스프린트3"
+ * "이차" → "2차"
+ */
+function normalizeWithKoreanNums(text: string): string {
+  let result = normalize(text);
+  for (const [kr, num] of Object.entries(KOREAN_NUMS)) {
+    result = result.replaceAll(kr, num);
+  }
+  return result;
 }
 
 // ── Levenshtein 거리 ──────────────────────────────────────────────
@@ -91,6 +131,36 @@ function levenshtein(a: string, b: string): number {
     [prev, curr] = [curr, prev];
   }
   return prev[alen]!;
+}
+
+/**
+ * haystack 내 길이 needle.length ±1 인 모든 부분 문자열에 대해
+ * Levenshtein 거리 ≤ maxDist 인 것이 있으면 true.
+ * STT 오류 보정용 ("삼찬" ↔ "삼차" → distance 1).
+ */
+function fuzzySubstringMatch(haystack: string, needle: string, maxDist: number): boolean {
+  const nl = needle.length;
+  if (nl === 0 || haystack.length === 0) return false;
+  // 슬라이딩 윈도우: needle 길이 ± maxDist 범위
+  for (let wl = Math.max(1, nl - maxDist); wl <= nl + maxDist; wl++) {
+    for (let i = 0; i <= haystack.length - wl; i++) {
+      if (levenshtein(haystack.slice(i, i + wl), needle) <= maxDist) return true;
+    }
+  }
+  return false;
+}
+
+/** semanticMap에서 relation 속성의 대상 DB명 조회 */
+function getRelationTargetDb(
+  semanticMap: SemanticMap | null,
+  dbName: string,
+  propName: string,
+): string {
+  if (!semanticMap) return '(unknown)';
+  const db = semanticMap.databases[dbName];
+  if (!db?.relations) return '(unknown)';
+  const rel = db.relations.find((r) => r.property === propName);
+  return rel?.targetDb ?? '(unknown)';
 }
 
 // ── 별칭 생성 유틸리티 ──────────────────────────────────────────────
@@ -230,7 +300,19 @@ function convertPages(
   titleCache:   Map<string, string>,
   semanticMap:  SemanticMap | null,
 ): IndexedItem[] {
-  const statusFlow = semanticMap?.databases[dbName]?.statusFlow ?? null;
+  // statusFlow 조회: 정확매칭 우선, 실패 시 정규화 매칭 폴백
+  let statusFlow = semanticMap?.databases[dbName]?.statusFlow ?? null;
+  if (!statusFlow && semanticMap) {
+    const ndb = normalize(dbName);
+    for (const [key, info] of Object.entries(semanticMap.databases)) {
+      if (normalize(key) === ndb && info.statusFlow) { statusFlow = info.statusFlow; break; }
+    }
+  }
+  if (statusFlow) {
+    console.log(`[item-index] "${dbName}" statusFlow: notStarted=[${statusFlow.notStarted.join(',')}], inProgress=[${statusFlow.inProgress.join(',')}], done=[${statusFlow.done.join(',')}]`);
+  } else {
+    console.log(`[item-index] "${dbName}" statusFlow: (없음)`);
+  }
 
   return pages.map((page): IndexedItem => {
     const props  = page.properties ?? {};
@@ -238,7 +320,9 @@ function convertPages(
     const properties: Record<string, string | null> = {};
     const searchMeta: Record<string, PropertySearchMeta> = {};
 
-    for (const [name, val] of Object.entries(props)) {
+    for (const [rawName, val] of Object.entries(props)) {
+      // Notion API가 NBSP(U+00A0)를 속성명에 사용하는 경우가 있음 → 일반 공백으로 정규화
+      const name = rawName.replace(/\u00a0/g, ' ');
       const type = val['type'] as string | undefined;
       const s    = extractStringValue(val, titleCache);
       properties[name] = s;
@@ -248,6 +332,15 @@ function convertPages(
       if (!s || !type) continue;
 
       switch (type) {
+        case 'title': {
+          // 제목 검색용 별칭: 공백 제거 변형 포함 ("유저인증 구현하기" ↔ "유저인증구현하기")
+          searchMeta[name] = {
+            value:   s,
+            aliases: generateTextAliases(s),
+          };
+          break;
+        }
+
         case 'status': {
           let semantic: string | undefined;
           if (statusFlow) {
@@ -304,7 +397,57 @@ function convertPages(
       }
     }
 
-    return {
+    // TemporalMeta 계산
+    let temporal: TemporalMeta | undefined;
+    if (page.created_time) {
+      const now     = new Date();
+      const created = new Date(page.created_time);
+      const edited  = page.last_edited_time ? new Date(page.last_edited_time) : created;
+      const msPerDay = 86_400_000;
+      const ageInDays         = Math.floor((now.getTime() - created.getTime()) / msPerDay);
+      const lastEditedDaysAgo = Math.floor((now.getTime() - edited.getTime())  / msPerDay);
+
+      // 상태 기반 stale 판단:
+      // - not_started + 14일 이상 → 시작도 안 한 채 방치
+      // - in_progress + 마지막 수정 7일 이상 → 진행 중이지만 정체
+      const statusSemantic = Object.values(searchMeta).find((m) => m.semantic)?.semantic;
+      const isStale =
+        (statusSemantic === 'not_started' && ageInDays > 14) ||
+        (statusSemantic === 'in_progress' && lastEditedDaysAgo > 7);
+
+      // 이월 추정: 2주 스프린트 기준 (done 제외)
+      const carryoverCount = statusSemantic !== 'done'
+        ? Math.max(0, Math.floor(ageInDays / 14))
+        : 0;
+
+      temporal = {
+        createdAt:         page.created_time.slice(0, 10),
+        lastEditedAt:      (page.last_edited_time ?? page.created_time).slice(0, 10),
+        ageInDays,
+        lastEditedDaysAgo,
+        isStale,
+        isRecent:          ageInDays <= 3,
+        carryoverCount,
+      };
+    }
+
+    // 엔티티 관계 추출
+    const relations: EntityRelation[] = [];
+    for (const [rawName, val] of Object.entries(props)) {
+      const name = rawName.replace(/\u00a0/g, ' ');
+      if (val['type'] === 'relation') {
+        const arr = val['relation'] as Array<{ id: string }> | undefined;
+        if (!arr?.length) continue;
+        // semanticMap에서 관계 대상 DB명 조회
+        const targetDbName = getRelationTargetDb(semanticMap, dbName, name);
+        for (const r of arr) {
+          const resolvedTitle = titleCache.get(r.id) ?? r.id;
+          relations.push({ property: name, targetDbName, targetPageId: r.id, targetTitle: resolvedTitle });
+        }
+      }
+    }
+
+    const item: IndexedItem = {
       pageId:          page.id,
       title,
       normalizedTitle: normalize(title),
@@ -312,7 +455,10 @@ function convertPages(
       dataSourceId,
       properties,
       searchMeta,
+      relations,
     };
+    if (temporal) item.temporal = temporal;
+    return item;
   });
 }
 
@@ -380,7 +526,8 @@ async function fetchAllPages(
           method: 'POST',
           body:   JSON.stringify(body),
         });
-      } catch {
+      } catch (err) {
+        console.warn(`[item-index] data_source 쿼리 실패: ${String(err)}`);
         if (!fallbackUrl) break;
         useDataSource = false;
       }
@@ -392,7 +539,8 @@ async function fetchAllPages(
           method: 'POST',
           body:   JSON.stringify(body),
         });
-      } catch {
+      } catch (err) {
+        console.warn(`[item-index] database 쿼리 실패: ${String(err)}`);
         break;
       }
     }
@@ -445,7 +593,7 @@ export class ItemIndex {
     dbName:       string,
     databaseId?:  string,
   ): Promise<void> {
-    console.log(`[item-index] "${dbName}" 로드 시작`);
+    console.log(`[item-index] "${dbName}" 로드 시작 (ds=${dataSourceId?.slice(0,8) ?? 'none'}, db=${databaseId?.slice(0,8) ?? 'none'})`);
 
     const pages = await fetchAllPages(dataSourceId, databaseId);
     if (!pages.length) {
@@ -498,9 +646,19 @@ export class ItemIndex {
    * @param limit    최대 결과 수 (기본 10)
    */
   search(query: string, dbFilter?: string, limit = 10): IndexedItem[] {
-    const candidates = dbFilter
-      ? (this.items.get(dbFilter) ?? [])
-      : [...this.items.values()].flat();
+    let candidates: IndexedItem[];
+    if (dbFilter) {
+      candidates = this.items.get(dbFilter) ?? [];
+      // 정규화 폴백
+      if (candidates.length === 0) {
+        const nf = normalize(dbFilter);
+        for (const [key, items] of this.items) {
+          if (normalize(key) === nf && items.length > 0) { candidates = items; break; }
+        }
+      }
+    } else {
+      candidates = [...this.items.values()].flat();
+    }
 
     if (!candidates.length) return [];
 
@@ -577,11 +735,40 @@ export class ItemIndex {
    * dateRange 필터가 있으면 결과를 해당 prop 기준으로 오름차순 정렬.
    */
   getByFilter(dbName: string, filters: ResolvedFilter[]): IndexedItem[] {
-    const pool = this.items.get(dbName) ?? [];
+    let pool = this.items.get(dbName) ?? [];
+
+    // 정확한 키로 못 찾으면 정규화 비교 폴백
+    if (pool.length === 0 && dbName) {
+      const nq = normalize(dbName);
+      for (const [key, items] of this.items) {
+        if (normalize(key) === nq && items.length > 0) {
+          console.log(`[item-index] getByFilter 이름 보정: "${dbName}" → "${key}"`);
+          pool = items;
+          break;
+        }
+      }
+    }
+
+    if (filters.length) {
+      console.log(`[item-index] getByFilter "${dbName}": pool=${pool.length}, filters=${JSON.stringify(filters.map(f => ({ prop: f.prop, op: f.op, value: f.value, semantic: f.semantic })))}`);
+    }
 
     const filtered = filters.length
       ? pool.filter((item) => filters.every((f) => this._matchFilter(item, f)))
       : pool;
+
+    if (filters.length && filtered.length !== pool.length) {
+      console.log(`[item-index] getByFilter 결과: ${filtered.length}/${pool.length}개 매칭`);
+      // 첫 번째 아이템의 관련 속성값 디버깅
+      if (pool.length > 0 && filtered.length === 0) {
+        const sample = pool[0]!;
+        for (const f of filters) {
+          const val = sample.properties[f.prop];
+          const meta = sample.searchMeta[f.prop];
+          console.log(`[item-index] 매칭 실패 디버그: prop="${f.prop}" val=${JSON.stringify(val)} semantic=${meta?.semantic} aliases=${JSON.stringify(meta?.aliases?.slice(0,5))}`);
+        }
+      }
+    }
 
     // 날짜 필터가 있으면 해당 prop 기준 오름차순 정렬
     const dateProp = filters.find(
@@ -601,6 +788,11 @@ export class ItemIndex {
   }
 
   private _matchFilter(item: IndexedItem, f: ResolvedFilter): boolean {
+    // temporal 필터 — TemporalMeta 기반 판정
+    if (f.temporal) {
+      return this._matchTemporal(item, f.temporal);
+    }
+
     // semantic 필터 — searchMeta.semantic으로 즉시 판정
     if (f.semantic) {
       return this._matchSemantic(item, f.prop, f.semantic);
@@ -611,10 +803,19 @@ export class ItemIndex {
       return this._matchDateRange(item, f.prop, f.dateRange);
     }
 
-    const raw  = item.properties[f.prop];
-    const meta = item.searchMeta[f.prop];
-    const val  = raw ?? null;
+    let matchedProp = f.prop;
+    let raw  = item.properties[f.prop];
+    let meta = item.searchMeta[f.prop];
 
+    // 속성명 정규화 폴백
+    if (raw == null && f.prop) {
+      const np = normalize(f.prop);
+      for (const key of Object.keys(item.properties)) {
+        if (normalize(key) === np) { matchedProp = key; raw = item.properties[key]; meta = item.searchMeta[key]; break; }
+      }
+    }
+
+    const val  = raw ?? null;
     if (val === null) return f.op === 'not_equals';
 
     const op   = f.op ?? 'equals';
@@ -626,10 +827,13 @@ export class ItemIndex {
         if (val === fval) return true;
         // 2. 정규화 정확 매칭
         if (normalize(val) === normalize(fval)) return true;
+        // 2-b. 한글 숫자 변환 매칭 ("삼" ↔ "3")
+        if (normalizeWithKoreanNums(val) === normalizeWithKoreanNums(fval)) return true;
         // 3. searchMeta 별칭 매칭
         if (meta?.aliases) {
           const nf = normalize(fval);
-          if (meta.aliases.some((a) => a === fval || normalize(a) === nf)) return true;
+          const nfk = normalizeWithKoreanNums(fval);
+          if (meta.aliases.some((a) => a === fval || normalize(a) === nf || normalizeWithKoreanNums(a) === nfk)) return true;
         }
         return false;
       }
@@ -637,14 +841,28 @@ export class ItemIndex {
         return val !== fval && normalize(val) !== normalize(fval);
       case 'contains': {
         const nfval = normalize(fval);
+        const nfvalK = normalizeWithKoreanNums(fval);
         // 1. 원본 값 부분 매칭
         if (val.toLowerCase().includes(fval.toLowerCase())) return true;
-        // 2. searchMeta 별칭에서 부분 매칭
+        // 2. 정규화 부분 매칭
+        const nval = normalize(val);
+        if (nval.includes(nfval) || nfval.includes(nval)) return true;
+        // 3. 한글 숫자 변환 부분 매칭 ("아지토스프린트삼" ↔ "아지토 스프린트 3차")
+        const nvalK = normalizeWithKoreanNums(val);
+        if (nvalK.includes(nfvalK) || nfvalK.includes(nvalK)) return true;
+        // 4. searchMeta 별칭에서 부분 매칭
         if (meta?.aliases) {
           if (meta.aliases.some((a) => {
             const na = normalize(a);
-            return na.includes(nfval) || nfval.includes(na);
+            if (na.includes(nfval) || nfval.includes(na)) return true;
+            const naK = normalizeWithKoreanNums(a);
+            return naK.includes(nfvalK) || nfvalK.includes(naK);
           })) return true;
+        }
+        // 5. 퍼지 매칭 — STT 오류 보정 ("삼찬" ↔ "삼차", distance ≤ 1)
+        if (nfval.length >= 2 && fuzzySubstringMatch(nvalK, nfvalK, 1)) return true;
+        if (meta?.aliases) {
+          if (meta.aliases.some((a) => fuzzySubstringMatch(normalizeWithKoreanNums(a), nfvalK, 1))) return true;
         }
         return false;
       }
@@ -674,13 +892,36 @@ export class ItemIndex {
     return true;
   }
 
+  private _matchTemporal(
+    item:     IndexedItem,
+    temporal: NonNullable<ResolvedFilter['temporal']>,
+  ): boolean {
+    const t = item.temporal;
+    if (!t) return false;
+    switch (temporal) {
+      case 'stale':  return t.isStale;
+      case 'recent': return t.isRecent;
+      case 'old':    return t.ageInDays >= 30;
+      // overdue: stale이면서 21일 초과 (심각 방치)
+      default:       return false;
+    }
+  }
+
   private _matchSemantic(
     item:     IndexedItem,
     prop:     string,
     semantic: NonNullable<ResolvedFilter['semantic']>,
   ): boolean {
-    const val = item.properties[prop];
-    if (val === null) return false;
+    // 속성명 직접 매칭 또는 정규화 매칭
+    let val = item.properties[prop];
+    if (val == null) {
+      // 속성명 정규화 폴백 (예: "상태" vs "Status")
+      const np = normalize(prop);
+      for (const [key, v] of Object.entries(item.properties)) {
+        if (normalize(key) === np && v != null) { val = v; prop = key; break; }
+      }
+    }
+    if (val == null) return false;
 
     // searchMeta에 semantic이 있으면 즉시 판정 (인덱싱 시 계산 완료)
     const meta = item.searchMeta[prop];
@@ -718,7 +959,14 @@ export class ItemIndex {
   }
 
   private _getStatusFlow(dbName: string) {
-    return this.semanticMap?.databases[dbName]?.statusFlow ?? null;
+    const direct = this.semanticMap?.databases[dbName]?.statusFlow;
+    if (direct) return direct;
+    if (!this.semanticMap) return null;
+    const ndb = normalize(dbName);
+    for (const [key, info] of Object.entries(this.semanticMap.databases)) {
+      if (normalize(key) === ndb && info.statusFlow) return info.statusFlow;
+    }
+    return null;
   }
 
   // ── 갱신 ────────────────────────────────────────────────────────
@@ -802,6 +1050,20 @@ export class ItemIndex {
 
   getAll(dbName: string): IndexedItem[] {
     return this.items.get(dbName) ?? [];
+  }
+
+  /** 전체 DB의 모든 항목 반환 */
+  getAllItems(): IndexedItem[] {
+    const all: IndexedItem[] = [];
+    for (const items of this.items.values()) {
+      all.push(...items);
+    }
+    return all;
+  }
+
+  /** 인덱싱된 DB 이름 목록 */
+  getDbNames(): string[] {
+    return [...this.items.keys()];
   }
 
   getByPageId(pageId: string): IndexedItem | null {

@@ -285,18 +285,7 @@ export default defineBackground(() => {
               // Side Panel에도 브로드캐스트
               chrome.runtime.sendMessage({ type: 'RECORDING_STARTED' }).catch(() => {});
 
-              // Side Panel 닫기 (Chrome 116+: close() API, fallback: setOptions disabled)
-              try {
-                const sp = chrome.sidePanel as typeof chrome.sidePanel & {
-                  close?: (options: { tabId: number }) => Promise<void>;
-                };
-                if (typeof sp.close === 'function') {
-                  await sp.close({ tabId }).catch(() => {});
-                } else {
-                  await chrome.sidePanel.setOptions({ tabId, enabled: false }).catch(() => {});
-                  // 녹음 종료 후 다시 활성화할 수 있도록 재활성화는 STOP_RECORDING에서 처리
-                }
-              } catch { /* 패널 닫기 실패 → 무시 */ }
+              // Side Panel은 열린 채로 유지 (compact 모드로 전환됨)
             }
 
             sendResponse(res);
@@ -325,10 +314,8 @@ export default defineBackground(() => {
             // Side Panel에도 브로드캐스트
             chrome.runtime.sendMessage({ type: 'RECORDING_STOPPED' }).catch(() => {});
 
-            // Side Panel 재활성화 (START_RECORDING에서 setOptions로 비활성화했을 경우 복원)
-            await chrome.sidePanel.setOptions({ tabId, enabled: true }).catch(() => {});
-
-            // Side Panel 자동 열기
+            // Side Panel이 이미 열려 있으면 expanded 모드로 전환됨 (RECORDING_STOPPED 메시지)
+            // 닫혀 있으면 자동 열기
             await chrome.sidePanel.open({ tabId }).catch(() => {});
 
             console.log('[bg] STOP_RECORDING done, broadcasted RECORDING_STOPPED');

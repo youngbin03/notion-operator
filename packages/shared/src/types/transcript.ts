@@ -90,6 +90,12 @@ export type WebSocketMessage =
 
 export interface WorkspaceConfig {
   teamMembers?: string[];
+  kanbanDbId?:              string;
+  kanbanDataSourceId?:      string;
+  kanbanDbSchema?:          import('./workspace.js').DbSchema;
+  actionItemsDbId?:         string;
+  actionItemsDataSourceId?: string;
+  actionItemsDbSchema?:     import('./workspace.js').DbSchema;
 }
 
 export interface ProcessMeetingRequest {

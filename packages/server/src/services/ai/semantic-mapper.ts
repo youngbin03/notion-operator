@@ -221,14 +221,29 @@ function normalizeResponse(
   // dataSourceId/Url 룩업 테이블 (DB명 → DatabaseSchema)
   const dbByName = new Map(structure.databases.map((d) => [d.name, d]));
 
+  // 정규화된 이름 → 원본 이름 매핑 (Haiku가 약간 다른 이름을 사용하는 경우 보정)
+  const normName = (s: string) => s.normalize('NFC').toLowerCase().replace(/\s+/g, '').replace(/[^\p{L}\p{N}]/gu, '');
+  const normToOriginal = new Map(structure.databases.map((d) => [normName(d.name), d.name]));
+
   // ── databases ─────────────────────────────────────────────────
   if (raw['databases'] && typeof raw['databases'] === 'object') {
     const dbs = raw['databases'] as Record<string, unknown>;
 
-    for (const [dbName, info] of Object.entries(dbs)) {
+    for (const [rawDbName, info] of Object.entries(dbs)) {
       if (!info || typeof info !== 'object') continue;
       const d   = info as Record<string, unknown>;
-      const ref = dbByName.get(dbName);
+
+      // Haiku가 반환한 키가 PageStructure와 다를 수 있음 → 정규화 매칭으로 보정
+      let ref = dbByName.get(rawDbName);
+      let dbName = rawDbName;
+      if (!ref) {
+        const canonical = normToOriginal.get(normName(rawDbName));
+        if (canonical) {
+          ref    = dbByName.get(canonical)!;
+          dbName = canonical;
+          console.log(`[semantic-mapper] DB명 보정: "${rawDbName}" → "${canonical}"`);
+        }
+      }
 
       const dbInfo: DbSemanticInfo = {
         dataSourceId:  typeof d['dataSourceId'] === 'string'

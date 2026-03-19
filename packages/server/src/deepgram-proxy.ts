@@ -16,7 +16,9 @@ import { parsePageStructure } from './services/notion/schema-parser.js';
 import { generateSemanticMap, buildFallbackSemanticMap } from './services/ai/semantic-mapper.js';
 import { getCachedSemanticMap, cacheSemanticMap } from './services/notion/semantic-cache.js';
 import { saveSemanticMapToNotion, hashStructure } from './services/notion/semantic-page.js';
-import { registerPrefetch, unregisterPrefetch } from './services/notion/prefetch-registry.js';
+import { registerPrefetch, unregisterPrefetch, cachePrefetchStructure } from './services/notion/prefetch-registry.js';
+import { notionFetch } from './services/notion/client.js';
+import { MeetingEventType } from './services/ai/classifier.js';
 
 // ── Deepgram URL ──────────────────────────────────────────────────
 
@@ -83,6 +85,9 @@ async function prefetchSemanticMap(parentPageId: string): Promise<void> {
   }
 
   const structure = await parsePageStructure(parentPageId);
+  // PageStructure 캐시 → KnowledgeSession이 Phase A를 다시 호출하지 않도록
+  cachePrefetchStructure(parentPageId, structure);
+
   const sampleMap = await fetchSampleItems(structure.databases);
 
   let map = await generateSemanticMap(structure, sampleMap);
@@ -105,6 +110,46 @@ async function prefetchSemanticMap(parentPageId: string): Promise<void> {
 }
 
 
+// ── 참석자 이름 추출 ────────────────────────────────────────────────
+
+function extractAttendeeNames(
+  text: string,
+  teamMembers: Array<{ name: string }>,
+): string[] {
+  const names: string[] = [];
+
+  // 1. teamMembers에서 텍스트에 포함된 이름 매칭
+  for (const m of teamMembers) {
+    if (!m.name) continue;
+    if (text.includes(m.name)) {
+      names.push(m.name);
+      continue;
+    }
+    // 성 제외 이름 매칭 (3자 이상 풀네임에서 성 제외: "김성은" → "성은")
+    if (m.name.length >= 3) {
+      const shortName = m.name.substring(1);
+      if (text.includes(shortName)) names.push(m.name);
+    }
+  }
+
+  // 2. teamMembers에서 못 찾으면 — 패턴 기반 추출
+  // "참석자는 A, B" / "참여자 A B" / "회의참여자는 A B"
+  if (names.length === 0) {
+    const match = text.match(/(?:참석자|참여자|참가자)[는은\s:]*(.+)/);
+    if (match?.[1]) {
+      const raw = match[1].replace(/입니다|이요|이에요|요|다/g, '').trim();
+      // 쉼표, 공백, "그리고", "랑", "하고" 등으로 분리
+      const parts = raw.split(/[,、]\s*|\s+(?:그리고|랑|하고|와|과)\s+|\s+/).filter(Boolean);
+      // 2~4글자 한글 이름만 추출
+      for (const part of parts) {
+        if (/^[가-힣]{2,4}$/.test(part)) names.push(part);
+      }
+    }
+  }
+
+  return names;
+}
+
 // ── Deepgram 프록시 생성 ──────────────────────────────────────────
 
 export function createDeepgramProxy(port: number): WebSocketServer {
@@ -123,6 +168,7 @@ export function createDeepgramProxy(port: number): WebSocketServer {
     let meetingPageId: string | null = null;
     let pageSnapshot:     PageSnapshot     | null = null;
     let knowledgeSession: KnowledgeSession | null = null;
+    let currentAttendees: string[] = [];
 
     // 세션 레지스트리에 등록: worker → WS 알림 경로
     registerSession(sessionId, (msg) => {
@@ -142,6 +188,48 @@ export function createDeepgramProxy(port: number): WebSocketServer {
         const hasContext = knowledgeSession?.isReady() ?? false;
         if (hasContext && (event.type === 'ACTION_ITEM' || event.type === 'STATUS_UPDATE')) {
           console.log(`[proxy] classifier event skipped (knowledge session): ${event.type}`);
+          return;
+        }
+
+        // ── ATTENDEE 감지 → 회의록 참석자 섹션 업데이트 ────────────
+        if (event.type === MeetingEventType.ATTENDEE && meetingPageId) {
+          const names = extractAttendeeNames(event.rawText, knowledgeSession?.getTeamMembers() ?? []);
+          if (names.length > 0) {
+            // 새로 감지된 이름을 기존 참석자에 추가 (중복 제거)
+            const prev = new Set(currentAttendees);
+            for (const n of names) prev.add(n);
+            const updated = [...prev];
+
+            if (updated.length > currentAttendees.length || currentAttendees.length === 0) {
+              const oldText = currentAttendees.length > 0
+                ? currentAttendees.join(', ')
+                : ATTENDEE_PLACEHOLDER;
+              const newText = updated.join(', ');
+              currentAttendees = updated;
+
+              notionFetch(`/pages/${meetingPageId}/markdown`, {
+                method: 'PATCH',
+                body: JSON.stringify({
+                  type: 'update_content',
+                  update_content: {
+                    content_updates: [{ old_str: oldText, new_str: newText }],
+                  },
+                }),
+              }).then(() => {
+                console.log(`[proxy] 참석자 업데이트: ${newText}`);
+              }).catch((err) => {
+                console.warn(`[proxy] 참석자 업데이트 실패:`, String(err));
+              });
+            }
+          }
+        }
+
+        // 활동 탭에 표시하지 않을 이벤트 유형 필터링
+        // ATTENDEE: 참석자 감지 (위에서 자동 처리됨)
+        // NO_ACTION: 인사, 잡담 등 실행 불가 이벤트
+        // DISCUSSION / REFERENCE: 정보성 이벤트 (액션 불필요)
+        const nonActionableTypes: string[] = ['ATTENDEE', 'NO_ACTION', 'DISCUSSION', 'REFERENCE'];
+        if (nonActionableTypes.includes(event.type)) {
           return;
         }
 
@@ -170,7 +258,12 @@ export function createDeepgramProxy(port: number): WebSocketServer {
         const commandId = randomUUID();
         const isAutoExec =
           cmd.commandType === 'query_and_display' ||
-          cmd.commandType === 'summarize';
+          cmd.commandType === 'summarize' ||
+          cmd.commandType === 'fetch_page' ||
+          cmd.commandType === 'query_sub_db' ||
+          cmd.commandType === 'update_properties' ||
+          cmd.commandType === 'move_items' ||
+          cmd.commandType === 'create_items';
 
         const sendResult = (result: { ok: boolean; commandType: string; summary: string; detail?: string; error?: string }) => {
           const resultMsg: WsCommandResultMessage = {
@@ -183,7 +276,7 @@ export function createDeepgramProxy(port: number): WebSocketServer {
         };
 
         if (isAutoExec && meetingPageId) {
-          // read-only 명령 → 서버 즉시 실행 (클라이언트 확인 불필요)
+          // 음성 명령 → 서버 즉시 실행 (read/write 모두 자동 실행)
           // hasSemanticMap() = Phase B 완료 → 명령 수신 가능 (Phase C 미완료면 내부 큐에 보관)
           console.log(`[proxy] auto-executing: ${cmd.commandType} (session=${sessionId})`);
           const execPromise = knowledgeSession?.hasSemanticMap()
@@ -201,7 +294,7 @@ export function createDeepgramProxy(port: number): WebSocketServer {
             console.log(`[proxy] voice_command sent (Phase B 미완료): ${cmd.commandType} (session=${sessionId})`);
           }
         } else {
-          // write 명령 or 컨텍스트 미로드 → 클라이언트 토스트로 확인
+          // navigate 등 나머지 명령 or 컨텍스트 미로드 → 클라이언트 토스트로 확인
           const msg: WebSocketMessage = {
             type: 'voice_command', commandId, command: cmd, originalText,
           };

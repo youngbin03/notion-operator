@@ -52,9 +52,9 @@ ${sqlSchemas.trim()}
 ${vocabLines.length > 0 ? `\n## 용어 사전\n${vocabLines.join('\n')}` : ''}${membersLine}
 
 ## 명령 타입
-- query_and_display: 데이터 조회 후 회의록에 정리
+- query_and_display: 데이터 조회 후 회의록에 정리 (정리/보여줘/뽑아줘/조회)
 - move_items: 기존 항목을 다른 관계(스프린트 등)로 이동
-- create_items: 새 항목 생성
+- create_items: 새 항목 생성 (추가/등록/만들어줘/넣어줘)
 - update_properties: 기존 항목 속성 변경
 - summarize: 현황 집계/요약
 - navigate: 페이지 열기
@@ -71,6 +71,13 @@ ${vocabLines.length > 0 ? `\n## 용어 사전\n${vocabLines.join('\n')}` : ''}${
 상대 키워드: today(오늘), this_week(이번주), next_week(다음주), this_month(이번달), overdue(기한초과)
 단일 날짜 비교: op: "after"|"before"|"on_or_after"|"on_or_before", value: "YYYY-MM-DD"
 
+## 시간 기반 필터 (temporal)
+항목의 생성일/수정일 기반 필터링. semantic 대신 temporal 키를 사용:
+- "stale": 14일 이상 경과 + 미완료 (오래 방치된 항목)
+- "recent": 최근 3일 이내 생성된 항목
+- "old": 30일 이상된 항목
+예: { "temporal": "stale" } — prop 불필요
+
 ## 출력 형식
 { 로 시작하고 } 로 끝나는 순수 JSON만 출력하라. 코드 펜스(\`\`\`)나 설명 텍스트를 절대 포함하지 마라.
 {
@@ -80,7 +87,8 @@ ${vocabLines.length > 0 ? `\n## 용어 사전\n${vocabLines.join('\n')}` : ''}${
   "filters": [
     { "property": "속성명", "value": "값", "op": "equals|not_equals|contains" },
     { "property": "속성명", "semantic": "not_done|done|in_progress|not_started" },
-    { "property": "날짜속성명", "op": "date_range", "value": "next_week" }
+    { "property": "날짜속성명", "op": "date_range", "value": "next_week" },
+    { "temporal": "stale|recent|old" }
   ],
   "moveRelation": { "property": "관계속성명", "value": "이동 대상 키워드" },
   "resetStatus": "이동 후 초기화할 상태값",
@@ -89,7 +97,7 @@ ${vocabLines.length > 0 ? `\n## 용어 사전\n${vocabLines.join('\n')}` : ''}${
   "updates": [{ "property": "속성명", "value": "값" }],
   "scope": { "sprint": "스프린트 키워드" },
   "groupBy": "속성명",
-  "displayFormat": "table|list|summary",
+  "displayFormat": "table|list|summary (기본값: table — 항목 목록 조회 시 항상 table 사용)",
   "targetQuery": "검색어",
   "confidence": 0.0~1.0,
   "ambiguous": false,
@@ -199,7 +207,7 @@ ${knowledgeContext}
   "targets": [{ "filter": { "prop": "속성명", "value": "값" }, "db": "DB명" }],
   "scope": { "sprint": "스프린트명" },
   "groupBy": "속성명",
-  "displayFormat": "table|list|summary",
+  "displayFormat": "table|list|summary (기본값: table — 항목 목록 조회 시 항상 table 사용)",
   "resetStatus": "상태값",
   "defaultProperties": { "속성명": "값" },
   "targetQuery": "검색어",
@@ -233,6 +241,14 @@ function normalizeSemanticOutput(raw: Record<string, unknown>): ParsedCommand {
   if (rawFilters?.length) {
     result.filterConditions = rawFilters
       .map((f): FilterCondition | null => {
+        // temporal 필터 (prop 불필요)
+        const temporal = f['temporal'] as 'stale' | 'recent' | 'old' | undefined;
+        if (temporal) {
+          const fc: FilterCondition = { prop: '_temporal' };
+          fc.temporal = temporal;
+          return fc;
+        }
+
         const prop = ((f['property'] ?? f['prop']) as string | undefined)?.trim() ?? '';
         if (!prop) return null;
 

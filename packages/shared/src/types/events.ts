@@ -29,6 +29,8 @@ export interface FilterCondition {
   value?:    string;
   /** 의미 기반 필터 — CommandResolver가 statusFlow로 변환 */
   semantic?: 'not_done' | 'done' | 'in_progress' | 'not_started';
+  /** 시간 기반 필터 — TemporalMeta 활용 (stale/recent/old) */
+  temporal?: 'stale' | 'recent' | 'old';
 }
 
 export interface PropertyUpdate {

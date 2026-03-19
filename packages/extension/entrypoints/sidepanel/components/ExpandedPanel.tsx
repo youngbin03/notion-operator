@@ -148,7 +148,7 @@ export function ExpandedPanel({
               </span>
             </div>
           ) : (
-            <span className="text-[13px] font-medium">Meeting Notes</span>
+            <span className="text-[13px] font-medium">Meets</span>
           )}
         </div>
 

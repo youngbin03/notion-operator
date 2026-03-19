@@ -77,6 +77,14 @@ export interface SavedWorkspaceConfig {
   meetingNotesParentId: string;
   /** 팀원 매핑 (전사 이름 → Notion 유저 ID) */
   teamMembers?: TeamMemberMapping[];
+  /** 레거시: 칸반 DB 매핑 */
+  kanbanDbId?:              string;
+  kanbanDataSourceId?:      string;
+  kanbanDbSchema?:          DbSchema;
+  /** 레거시: 액션아이템 DB 매핑 */
+  actionItemsDbId?:         string;
+  actionItemsDataSourceId?: string;
+  actionItemsDbSchema?:     DbSchema;
 }
 
 export interface WorkspaceConfigResponse {

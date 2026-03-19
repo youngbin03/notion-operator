@@ -133,7 +133,9 @@ function parseProperties(
   rawProps:  Record<string, RawProp>,
   dsUrlMap:  Map<string, string>,  // databaseId → collection:// URL
 ): PropertySchema[] {
-  return Object.entries(rawProps).map(([name, raw]): PropertySchema => {
+  return Object.entries(rawProps).map(([rawName, raw]): PropertySchema => {
+    // Notion API가 NBSP(U+00A0)를 속성명에 사용하는 경우 → 일반 공백으로 정규화
+    const name = rawName.replace(/\u00a0/g, ' ');
     const prop: PropertySchema = { name, type: raw.type };
 
     switch (raw.type) {

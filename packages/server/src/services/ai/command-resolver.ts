@@ -156,9 +156,30 @@ export class CommandResolver {
     );
 
     // 3. targetItems 확정 (move / update / query)
-    const targetItems = targetDb
-      ? this.itemIndex.getByFilter(targetDb.name, filters)
-      : [];
+    // 제목 필터가 복수개이면 각각을 OR 조건으로 처리 (개별 항목 대상)
+    let targetItems: IndexedItem[];
+    if (targetDb) {
+      const titleProp = this._getTitlePropName(targetDb.name);
+      const titleFilters  = filters.filter((f) => f.prop === titleProp || f.prop === '제목');
+      const otherFilters  = filters.filter((f) => f.prop !== titleProp && f.prop !== '제목');
+
+      if (titleFilters.length >= 2) {
+        // 각 제목 필터를 개별 쿼리로 분리 (OR 조건)
+        const seen = new Set<string>();
+        const items: IndexedItem[] = [];
+        for (const tf of titleFilters) {
+          const hits = this.itemIndex.getByFilter(targetDb.name, [tf, ...otherFilters]);
+          for (const item of hits) {
+            if (!seen.has(item.pageId)) { seen.add(item.pageId); items.push(item); }
+          }
+        }
+        targetItems = items;
+      } else {
+        targetItems = this.itemIndex.getByFilter(targetDb.name, filters);
+      }
+    } else {
+      targetItems = [];
+    }
 
     // 4. targetRelation → pageId
     const targetRelation = parsed.targetRelation
@@ -222,6 +243,16 @@ export class CommandResolver {
     return result;
   }
 
+  /** DB의 title 속성명 반환 (기본값: "제목") */
+  private _getTitlePropName(dbName: string): string {
+    const dbInfo = this.semanticMap.databases[dbName];
+    if (dbInfo) {
+      const entry = Object.entries(dbInfo.properties).find(([, p]) => p.role === 'title');
+      if (entry) return entry[0];
+    }
+    return '제목';
+  }
+
   // ── Step 1: DB 이름 → ResolvedDb ─────────────────────────────────
 
   private _resolveDb(name: string, warnings: string[]): ResolvedDb | undefined {
@@ -276,6 +307,11 @@ export class CommandResolver {
     warnings:   string[],
   ): ResolvedFilter[] {
     return conditions.map((cond): ResolvedFilter => {
+      // ── temporal 필터 ─────────────────────────────────────────────────
+      if (cond.temporal) {
+        return { prop: cond.prop, temporal: cond.temporal };
+      }
+
       // ── 날짜 범위 op ────────────────────────────────────────────────
       if (cond.op === 'date_range') {
         const value = cond.value ?? '';

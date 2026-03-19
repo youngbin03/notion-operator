@@ -8,7 +8,12 @@ export default defineConfig({
     server: { port: 3002 },
   },
   manifest: {
-    name: 'Meeting Notes for Notion',
+    name: 'Meets: Notion AI Note-taking',
+    icons: {
+      16:  '/icon-16.png',
+      48:  '/icon-48.png',
+      128: '/icon-128.png',
+    },
     permissions: ['sidePanel', 'tabs', 'storage', 'scripting'],
     host_permissions: [
       'https://api.notion.com/*',

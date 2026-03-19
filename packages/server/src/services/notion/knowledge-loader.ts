@@ -184,7 +184,9 @@ function buildRichSchema(
     relationProps: [],
   };
 
-  for (const [name, prop] of Object.entries(props)) {
+  for (const [rawName, prop] of Object.entries(props)) {
+    // Notion API NBSP(U+00A0) → 일반 공백
+    const name = rawName.replace(/\u00a0/g, ' ');
     schema.properties.push({ name, id: prop.id, type: prop.type });
 
     switch (prop.type) {
@@ -274,7 +276,8 @@ function convertItems(
 
     const item: KnowledgeItem = { pageId: page.id, title: '', properties: {} };
 
-    for (const [propName, propVal] of Object.entries(props)) {
+    for (const [rawPropName, propVal] of Object.entries(props)) {
+      const propName = rawPropName.replace(/\u00a0/g, ' ');
       const type = propVal['type'] as string;
       const val  = extractPropValue(propVal, type, relationTitleMap);
       if (val !== null) item.properties[propName] = val;
