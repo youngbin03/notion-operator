@@ -199,6 +199,55 @@ interface LastDisplayedQuery {
   timestamp:     number;
 }
 
+// ── 회의록 DB 탐색 (standalone) ──────────────────────────────────
+
+export interface MeetingDbInfo {
+  databaseId:   string;
+  dataSourceId: string;
+  titleProp:    string;
+  dateProp:     string | null;
+}
+
+/**
+ * 시맨틱 맵의 subPages에서 회의록 DB를 찾아 반환
+ * "회의록", "미팅", "meeting" 키워드를 가진 database_container subPage의
+ * childDatabases 중 첫 번째 DB의 정보를 반환
+ */
+export function findMeetingNotesDb(
+  semanticMap:   SemanticMap | null,
+  pageStructure: PageStructure | null,
+): MeetingDbInfo | null {
+  if (!semanticMap || !pageStructure) return null;
+
+  for (const [pageName, pageInfo] of Object.entries(semanticMap.subPages ?? {})) {
+    const isMeetingPage =
+      pageName.includes('회의') ||
+      pageName.includes('미팅') ||
+      pageName.toLowerCase().includes('meeting') ||
+      (pageInfo.userTerms ?? []).some((t) =>
+        t.includes('회의') || t.includes('미팅') || t.toLowerCase().includes('meeting'),
+      );
+
+    if (!isMeetingPage || pageInfo.contentType !== 'database_container') continue;
+
+    const subPage = pageStructure.subPages?.find((sp) => sp.title === pageName);
+    if (!subPage?.childDatabases?.length) continue;
+
+    const childDb = subPage.childDatabases[0]!;
+    const titleProp = childDb.properties?.find((p) => p.type === 'title')?.name ?? '이름';
+    const dateProp  = childDb.properties?.find((p) => p.type === 'date')?.name ?? null;
+
+    return {
+      databaseId:   childDb.databaseId,
+      dataSourceId: childDb.dataSourceId,
+      titleProp,
+      dateProp,
+    };
+  }
+
+  return null;
+}
+
 export class KnowledgeSession {
   private semanticMap:     SemanticMap | null     = null;
   private pageStructure:   PageStructure | null   = null;
@@ -209,6 +258,14 @@ export class KnowledgeSession {
   private dbIdMap:         Map<string, string>     = new Map();
   /** 마지막 표시된 쿼리 (업데이트 시 테이블 교체용) */
   private lastDisplayedQuery: LastDisplayedQuery | null = null;
+
+  // ── Phase B 완료 알림 ─────────────────────────────────────────────
+  private phaseBResolve!:  () => void;
+  readonly whenPhaseBReady: Promise<void>;
+
+  constructor() {
+    this.whenPhaseBReady = new Promise((r) => { this.phaseBResolve = r; });
+  }
 
   // ── 대기 큐 ──────────────────────────────────────────────────────
   private phaseCComplete:  boolean                 = false;
@@ -338,6 +395,9 @@ export class KnowledgeSession {
 
     // 시맨틱 맵 페이지 저장은 Phase C 완료 후로 연기 (항목 통계 포함)
 
+    // Phase B 완료 시그널 (회의록 DB 탐색 등 후속 작업 트리거)
+    this.phaseBResolve();
+
     // SemanticMap members를 먼저 teamMembers에 반영 (ATTENDEE 감지 즉시 활용)
     const mapMembers: TeamMember[] = Object.entries(resolvedMap.members).map(([name]) => ({
       userId: '', name,
@@ -427,6 +487,16 @@ export class KnowledgeSession {
 
   getTeamMembers(): TeamMember[] {
     return this.teamMembers;
+  }
+
+  getPageStructure(): PageStructure | null {
+    return this.pageStructure;
+  }
+
+  // ── 회의록 DB 탐색 ────────────────────────────────────────────────
+
+  findMeetingNotesDb(): MeetingDbInfo | null {
+    return findMeetingNotesDb(this.semanticMap, this.pageStructure);
   }
 
   // ── 명령 실행 ────────────────────────────────────────────────────

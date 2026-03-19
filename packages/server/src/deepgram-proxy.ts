@@ -5,7 +5,7 @@ import type { SavedWorkspaceConfig } from '@notion-ai/shared';
 import { TranscriptBuffer } from './services/transcription/buffer.js';
 import { postprocessTranscript } from './services/transcription/postprocess.js';
 import type { ClassifiedEvent } from './services/ai/classifier.js';
-import { createPageWithMarkdown, getPage } from './services/notion/pages.js';
+import { createPageWithMarkdown, createMeetingDbPage, getPage } from './services/notion/pages.js';
 import { registerSession, unregisterSession, enqueue, markSessionHasKnowledge } from './services/queue/notionQueue.js';
 import { loadConfig, patchConfig } from './services/config.js';
 import { takePageSnapshot, type PageSnapshot } from './services/notion/page-snapshot.js';
@@ -19,6 +19,7 @@ import { saveSemanticMapToNotion, hashStructure } from './services/notion/semant
 import { registerPrefetch, unregisterPrefetch, cachePrefetchStructure } from './services/notion/prefetch-registry.js';
 import { notionFetch } from './services/notion/client.js';
 import { MeetingEventType } from './services/ai/classifier.js';
+import { generateBriefing } from './services/ai/briefing.js';
 
 // ── Deepgram URL ──────────────────────────────────────────────────
 
@@ -477,7 +478,7 @@ export function createDeepgramProxy(port: number): WebSocketServer {
             if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(msg));
           });
           knowledgeSession.initialize(parentId, buffer)
-            .then(() => {
+            .then(async () => {
               markSessionHasKnowledge(sessionId); // BullMQ 레거시 DB 작업 스킵 플래그
               const map = knowledgeSession!.getSemanticMap();
               console.log(
@@ -486,6 +487,28 @@ export function createDeepgramProxy(port: number): WebSocketServer {
                 `${knowledgeSession!.getTeamMembers().length}명 팀원 ` +
                 `(session=${sessionId})`,
               );
+
+              // 예측 브리핑 생성 (Phase C 완료 후, non-critical)
+              try {
+                const briefing = await generateBriefing(
+                  parentId,
+                  knowledgeSession!.getSemanticMap(),
+                  knowledgeSession!.getItemIndex(),
+                );
+                if (briefing && client.readyState === WebSocket.OPEN) {
+                  client.send(JSON.stringify({
+                    type:     'briefing',
+                    markdown: briefing.markdown,
+                    meta: {
+                      meetingCount: briefing.meetingCount,
+                      entityCount:  briefing.entityCount,
+                    },
+                  } satisfies WebSocketMessage));
+                  console.log(`[proxy] briefing 전송 (${briefing.meetingCount}회 기반, ${briefing.entityCount}개 엔티티)`);
+                }
+              } catch (err) {
+                console.warn('[proxy] briefing 생성 실패 (non-critical):', String(err));
+              }
             })
             .catch((err) => {
               // KnowledgeSession 실패 시 snapshot으로 폴백
@@ -495,17 +518,30 @@ export function createDeepgramProxy(port: number): WebSocketServer {
                 .catch(console.warn);
             });
 
-          // 빈 회의록 페이지 생성
+          // 회의록 페이지 생성 — Phase B 완료 후 회의록 DB 탐색, 폴백으로 자식 페이지
           const today = new Date().toLocaleDateString('ko-KR', {
             year: 'numeric', month: '2-digit', day: '2-digit',
           }).replace(/\./g, '-').replace(/\s/g, '').replace(/-$/, '');
           const title = `${today} 회의록`;
+          const template = buildMeetingTemplate(title);
 
-          createPageWithMarkdown(
-            parentId,
-            title,
-            buildMeetingTemplate(title),
-          ).then((page) => {
+          // Phase B 대기 후 DB 항목으로 생성 시도 (최대 30초 타임아웃)
+          const ks = knowledgeSession;
+          Promise.race([
+            ks.whenPhaseBReady,
+            new Promise<void>((r) => setTimeout(r, 30_000)),
+          ]).then(async () => {
+            const meetingDb = ks.findMeetingNotesDb();
+            if (meetingDb) {
+              console.log(`[proxy] 회의록 DB 발견: ${meetingDb.databaseId} (titleProp=${meetingDb.titleProp})`);
+              return createMeetingDbPage(
+                meetingDb.databaseId, title, meetingDb.titleProp, meetingDb.dateProp, template,
+              );
+            }
+            // 회의록 DB 없으면 기존 방식 (자식 페이지)
+            console.log(`[proxy] 회의록 DB 없음 → 자식 페이지로 생성`);
+            return createPageWithMarkdown(parentId, title, template);
+          }).then((page) => {
             meetingPageId = page.id;
             console.log(`[proxy] meeting page created: ${page.url} (session=${sessionId})`);
 

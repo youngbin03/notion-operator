@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { processTranscript, generateFinalSummary } from '../services/ai/agent.js';
 import { loadConfig } from '../services/config.js';
-import { replacePageMarkdown, appendPageMarkdown, createPageWithMarkdown, getPage } from '../services/notion/pages.js';
+import { replacePageMarkdown, appendPageMarkdown, createPageWithMarkdown, createMeetingDbPage, getPage } from '../services/notion/pages.js';
 import { FOOTER_SENTINEL, BANNER_RECORDING } from '../constants.js';
 import { notionFetch } from '../services/notion/client.js';
 import { createView, MCP_VIEWS_ENABLED } from '../services/notion/mcp-client.js';
@@ -13,7 +13,11 @@ import {
   knowledgeToSnapshot,
 } from '../services/notion/knowledge-loader.js';
 import type { ProjectKnowledge } from '../services/notion/knowledge-loader.js';
+import { getCachedSemanticMap } from '../services/notion/semantic-cache.js';
+import { parsePageStructure } from '../services/notion/schema-parser.js';
+import { findMeetingNotesDb } from '../services/notion/knowledge-session.js';
 import { buildKnowledgeContext } from '../services/ai/context-builder.js';
+import { extractEntities, appendMeetingRecord, type MeetingEntityRecord } from '../services/ai/entity-memory.js';
 import type { TranscriptSegment, WorkspaceConfig, ActionResult } from '@notion-ai/shared';
 import type { WorkspaceConfig as ExecutorConfig } from '../services/notion/executor.js';
 
@@ -243,7 +247,7 @@ meetings.post('/finalize', async (c) => {
     }
   }
 
-  // ── 1-c. meetingPageId 없으면 회의 시작 전 페이지 미리 생성 ────────
+  // ── 1-c. meetingPageId 없으면 회의록 DB 항목 또는 자식 페이지로 생성 ──
   let preMeetingPageId: string | undefined = meetingPageId;
   let preMeetingPageUrl: string | undefined = body.meetingPageUrl;
   if (!preMeetingPageId) {
@@ -252,14 +256,31 @@ meetings.post('/finalize', async (c) => {
         year: 'numeric', month: '2-digit', day: '2-digit',
       }).replace(/\./g, '-').replace(/\s/g, '').replace(/-$/, '');
       const preTitle = `${today} 회의록`;
-      const prePage = await createPageWithMarkdown(notionPageId, preTitle, [
+      const preMarkdown = [
         `**날짜:** ${new Date().toLocaleDateString('ko-KR', { year: 'numeric', month: 'long', day: 'numeric', weekday: 'long' })}`,
         `**상태:** 🔄 처리 중`,
         '',
         '---',
         '',
         '_회의록을 생성하고 있습니다…_',
-      ].join('\n'));
+      ].join('\n');
+
+      // 회의록 DB 탐색: 캐시된 시맨틱 맵 + 구조 사용
+      const [cachedMap, ps] = await Promise.all([
+        getCachedSemanticMap(notionPageId),
+        parsePageStructure(notionPageId).catch(() => null),
+      ]);
+      const meetingDb = findMeetingNotesDb(cachedMap, ps);
+
+      let prePage;
+      if (meetingDb) {
+        console.log(`[finalize] 회의록 DB 발견: ${meetingDb.databaseId}`);
+        prePage = await createMeetingDbPage(
+          meetingDb.databaseId, preTitle, meetingDb.titleProp, meetingDb.dateProp, preMarkdown,
+        );
+      } else {
+        prePage = await createPageWithMarkdown(notionPageId, preTitle, preMarkdown);
+      }
       preMeetingPageId = prePage.id;
       preMeetingPageUrl = prePage.url;
       console.log(`[finalize] pre-created meeting page: ${prePage.url}`);
@@ -506,6 +527,35 @@ meetings.post('/finalize', async (c) => {
     console.warn('[finalize] queue wait check failed');
   }
 
+  // ── 6. 엔티티 메모리 저장 (non-critical, 비동기) ──────────────────
+  const entitySavePromise = (async () => {
+    if (!summaryText) return 0;
+    try {
+      const events = await extractEntities(summaryText);
+      if (events.length === 0) return 0;
+
+      const speakerNames = [...speakers].map(String);
+      const record: MeetingEntityRecord = {
+        meetingDate:   new Date().toISOString().split('T')[0] ?? '',
+        ...(finalPageId ? { meetingPageId: finalPageId } : {}),
+        events,
+        speakers:      speakerNames,
+        ...(duration > 0 ? { duration } : {}),
+      };
+      await appendMeetingRecord(notionPageId, record);
+      return events.length;
+    } catch (err) {
+      console.warn('[finalize] entity memory 저장 실패 (non-critical):', String(err));
+      return 0;
+    }
+  })();
+
+  // 최대 5초 대기 (브리핑 데이터 확보 우선, 초과 시 백그라운드 계속)
+  const entityCount = await Promise.race([
+    entitySavePromise,
+    new Promise<number>((r) => setTimeout(() => r(0), 5000)),
+  ]);
+
   return c.json({
     ok: true,
     pageUrl: finalPageUrl,
@@ -517,6 +567,7 @@ meetings.post('/finalize', async (c) => {
       duration: startedAt && endedAt ? endedAt - startedAt : undefined,
       speakerCount: speakers.size,
       segmentCount: transcriptSegments.filter((s) => s.isFinal).length,
+      entityCount,
     },
     viewsCreated: viewResults,
     queueDrained,

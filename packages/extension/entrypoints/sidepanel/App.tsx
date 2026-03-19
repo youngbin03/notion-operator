@@ -603,6 +603,18 @@ export default function App() {
         onSettings={() => setPage('settings')}
         onBulkAcceptToasts={handleBulkAcceptToasts}
         onRetry={error ? handleRetryFromBackup : undefined}
+        onNewRecording={async () => {
+          if (isRecording) {
+            stopTick();
+            setRecording(false);
+            setIsPaused(false);
+            const tabId = await getTabId();
+            await chrome.runtime.sendMessage({ type: 'STOP_RECORDING', tabId }).catch(() => {});
+          }
+          clearSegments();
+          clearEvents();
+          startRecording();
+        }}
         isPaused={isPaused}
         onPause={handlePause}
         onResume={handleResume}

@@ -75,6 +75,16 @@ export type WsCommandResultMessage = {
   error?:      string;
 };
 
+/** 회의 시작 시 예측 브리핑 */
+export type WsBriefingMessage = {
+  type:     'briefing';
+  markdown: string;
+  meta: {
+    meetingCount: number;
+    entityCount:  number;
+  };
+};
+
 export type WebSocketMessage =
   | WsTranscriptMessage
   | WsStatusMessage
@@ -84,7 +94,8 @@ export type WebSocketMessage =
   | WsCommandResultMessage
   | WsNotionUpdateMessage
   | WsMeetingPageCreatedMessage
-  | WsConfigUpdatedMessage;
+  | WsConfigUpdatedMessage
+  | WsBriefingMessage;
 
 // ── 회의 처리 API ────────────────────────────────────────────────
 

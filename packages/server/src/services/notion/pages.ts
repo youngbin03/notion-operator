@@ -34,6 +34,39 @@ export async function createPageWithMarkdown(
 }
 
 /**
+ * DB 항목으로 회의록 페이지 생성 (Notion Markdown API)
+ * 기존 회의록 DB에 항목으로 추가하여 DB 쿼리 가능하게 함
+ */
+export async function createMeetingDbPage(
+  databaseId: string,
+  title:      string,
+  titleProp:  string,
+  dateProp:   string | null,
+  markdown:   string,
+): Promise<PageResponse> {
+  const properties: Record<string, unknown> = {
+    [titleProp]: {
+      title: [{ type: 'text', text: { content: title } }],
+    },
+  };
+
+  if (dateProp) {
+    properties[dateProp] = {
+      date: { start: new Date().toISOString().split('T')[0] },
+    };
+  }
+
+  return notionFetch<PageResponse>('/pages', {
+    method: 'POST',
+    body: JSON.stringify({
+      parent: { type: 'database_id', database_id: databaseId },
+      properties,
+      markdown,
+    }),
+  });
+}
+
+/**
  * 블록 자식 추가 (끝에 append)
  * 2026-03-11: after 파라미터 → position 객체 사용
  */

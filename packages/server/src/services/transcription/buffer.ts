@@ -145,12 +145,13 @@ export class TranscriptBuffer {
     // ── 짧은 단편 처리: 10자 미만이면 pending 누적, 합산 ≥10자 또는 2초 후 플러시 ──
     const trimmed = text.trim();
 
-    if (trimmed.length < 10) {
+    // 15자 미만 단편: 누적 후 합산 처리 (불완전 문장 방지)
+    if (trimmed.length < 15) {
       this.pendingCommandChunks.push(trimmed);
       const accumulated = this.pendingCommandChunks.join(' ');
       console.log(`[buffer] short chunk accumulated (${accumulated.length}자): "${trimmed}"`);
 
-      if (accumulated.length >= 10) {
+      if (accumulated.length >= 15) {
         // 누적이 충분 → 즉시 처리
         if (this.pendingFlushTimer) { clearTimeout(this.pendingFlushTimer); this.pendingFlushTimer = null; }
         this.pendingCommandChunks = [];
@@ -224,18 +225,9 @@ export class TranscriptBuffer {
       return;
     }
 
-    // 최근 세그먼트 + fullText로 컨텍스트 구성
-    // 명령으로 claim된 세그먼트는 제외하여 이전 명령이 컨텍스트를 오염시키지 않도록 함
-    const recentSegs = this.segments
-      .filter((s) => !this.commandClaimedTimestamps.has(s.timestamp))
-      .slice(-3)
-      .map((s) => s.text);
-    // fullText가 이미 마지막 세그먼트에 포함되어 있으면 중복 방지
-    const last = recentSegs[recentSegs.length - 1];
-    const contextParts = last && fullText.includes(last)
-      ? [...recentSegs.slice(0, -1), fullText]
-      : [...recentSegs, fullText];
-    const contextText = contextParts.join(' ');
+    // 현재 명령 텍스트만 전달 — 이전 세그먼트는 파서 분류를 오염시킴
+    const contextText = fullText;
+    console.log('[parser] 입력 텍스트:', contextText);
 
     // 컨텍스트 빌드: SemanticMap 우선(경량), 없으면 레거시(전체 항목)
     const parsed = this.semanticMap && this.pageStructure

@@ -52,19 +52,34 @@ ${sqlSchemas.trim()}
 ${vocabLines.length > 0 ? `\n## 용어 사전\n${vocabLines.join('\n')}` : ''}${membersLine}
 
 ## 명령 타입
-- query_and_display: 데이터 조회 후 회의록에 정리 (정리/보여줘/뽑아줘/조회)
+- query_and_display: DB 항목을 필터/조회하여 회의록에 정리 (정리/보여줘/뽑아줘/조회/리스트/목록)
 - move_items: 기존 항목을 다른 관계(스프린트 등)로 이동
 - create_items: 새 항목 생성 (추가/등록/만들어줘/넣어줘)
 - update_properties: 기존 항목 속성 변경
-- summarize: 현황 집계/요약
+- summarize: 현황 집계/요약 (통계/현황/몇 개/카운트)
 - navigate: 페이지 열기
-- fetch_page: 하위 페이지 내용을 조회하여 회의록에 삽입 (targetPage 필드 사용)
-- query_sub_db: 하위 페이지 안에 있는 DB 조회 (targetPage + targetDb 필드 사용)
+- fetch_page: 특정 페이지의 본문 내용을 통째로 가져와 회의록에 삽입 (targetPage 필드 사용)
+- query_sub_db: 하위 페이지 안에 있는 DB를 조회 (targetPage + targetDb 필드 사용)
+
+## 분류 규칙 (중요!)
+1. "보여줘/정리해줘/뽑아줘/조회" + DB명 또는 필터 조건 → query_and_display
+2. "보여줘/가져와" + 특정 페이지명(DB가 아닌 문서) → fetch_page
+3. "지난 회의/이전 회의/저번 회의" + 조회 → query_sub_db (targetPage="회의록", targetDb 추론)
+4. fetch_page는 DB 필터 없이 페이지 본문을 통째로 가져올 때만 사용
+5. query_and_display는 DB 속성으로 필터링하여 항목 목록을 조회할 때 사용
+6. 키워드만으로 판단하지 말고, 대상이 DB인지 페이지인지를 기준으로 분류
 
 ## 중요
 항목의 정확한 이름을 출력할 필요 없다.
 "2차", "프론트" 같은 키워드만 추출하면 서버가 resolve한다.
 용어 사전의 term을 그대로 value에 쓰면 된다.
+
+## update_properties 규칙
+- 특정 항목을 수정할 때 filters에 title 속성(이름/제목)으로 대상 특정: { "property": "이름", "value": "키워드", "op": "contains" }
+- DB명 자체를 property로 쓰지 마라. DB의 실제 속성명을 사용하라.
+- 상태 변경: updates에 { "property": "상태", "value": "진행 중" } 형태
+- 우선순위 변경: updates에 { "property": "우선순위", "value": "높음" } 형태
+- 날짜 변경: updates에 { "property": "날짜속성명", "value": "YYYY-MM-DD" } 형태
 
 ## 날짜 필터
 날짜 속성에 대한 필터는 op: "date_range"를 사용하고 value에 상대 키워드를 넣는다.
@@ -140,6 +155,52 @@ ${vocabLines.length > 0 ? `\n## 용어 사전\n${vocabLines.join('\n')}` : ''}${
   "confidence": 0.9, "ambiguous": false
 }
 
+입력: "1차 스프린트 우선순위 낮춰줘"
+출력: {
+  "commandType": "update_properties",
+  "targetDb": "백로그",
+  "filters": [
+    { "property": "🚀 Sprint Board", "value": "1차", "op": "contains" }
+  ],
+  "updates": [{ "property": "우선순위", "value": "낮음" }],
+  "confidence": 0.85, "ambiguous": false
+}
+
+입력: "로그인 태스크 마감기한 23일로 변경해줘"
+출력: {
+  "commandType": "update_properties",
+  "targetDb": "백로그",
+  "filters": [
+    { "property": "이름", "value": "로그인", "op": "contains" }
+  ],
+  "updates": [{ "property": "마감기한", "value": "2026-03-23" }],
+  "confidence": 0.9, "ambiguous": false
+}
+
+입력: "아지토 스프린트 3차 우선순위 높음으로 바꿔줘"
+출력: {
+  "commandType": "update_properties",
+  "targetDb": "스프린트",
+  "filters": [
+    { "property": "이름", "value": "아지토", "op": "contains" },
+    { "property": "이름", "value": "3차", "op": "contains" }
+  ],
+  "updates": [{ "property": "우선순위", "value": "높음" }],
+  "confidence": 0.9, "ambiguous": false
+}
+
+입력: "아지토 스프린트 3차 진행 중으로 바꿔줘"
+출력: {
+  "commandType": "update_properties",
+  "targetDb": "스프린트",
+  "filters": [
+    { "property": "이름", "value": "아지토", "op": "contains" },
+    { "property": "이름", "value": "3차", "op": "contains" }
+  ],
+  "updates": [{ "property": "상태", "value": "진행 중" }],
+  "confidence": 0.9, "ambiguous": false
+}
+
 입력: "개발 일정 페이지 내용 가져와줘"
 출력: {
   "commandType": "fetch_page",
@@ -152,6 +213,14 @@ ${vocabLines.length > 0 ? `\n## 용어 사전\n${vocabLines.join('\n')}` : ''}${
   "commandType": "query_sub_db",
   "targetPage": "기획",
   "targetDb": "태스크",
+  "confidence": 0.85, "ambiguous": false
+}
+
+입력: "지난 회의 내용 요약해줘"
+출력: {
+  "commandType": "query_sub_db",
+  "targetPage": "회의록",
+  "targetDb": "회의록",
   "confidence": 0.85, "ambiguous": false
 }`;
 }

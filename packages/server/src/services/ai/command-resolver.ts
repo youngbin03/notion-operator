@@ -229,14 +229,19 @@ export class CommandResolver {
       }
     }
 
-    // query_sub_db: targetDb가 메인 DB에 없으면 하위 페이지 DB에서 탐색
-    if (parsed.commandType === 'query_sub_db' && !targetDb && parsed.targetDb) {
-      const subDb = this._resolveSubPageDb(parsed.targetDb, warnings);
-      if (subDb) {
-        result.targetDb        = subDb.resolvedDb;
-        result.targetPageId    = subDb.pageId;
-        result.targetPageTitle = subDb.pageTitle;
-        result.targetItems     = this.itemIndex.getByFilter(subDb.resolvedDb.name, filters);
+    // query_sub_db: 하위 페이지 DB를 우선 탐색 (메인 DB 부분 매칭 오류 방지)
+    if (parsed.commandType === 'query_sub_db') {
+      const searchDb = parsed.targetDb ?? parsed.targetQuery ?? '';
+      console.log(`[resolver] query_sub_db: searchDb="${searchDb}", targetDb="${parsed.targetDb}", targetQuery="${parsed.targetQuery}", hasPageStructure=${!!this.pageStructure}`);
+      if (searchDb) {
+        const subDb = this._resolveSubPageDb(searchDb, warnings);
+        console.log(`[resolver] _resolveSubPageDb result:`, subDb ? `${subDb.resolvedDb.name} in "${subDb.pageTitle}"` : 'null');
+        if (subDb) {
+          result.targetDb        = subDb.resolvedDb;
+          result.targetPageId    = subDb.pageId;
+          result.targetPageTitle = subDb.pageTitle;
+          result.targetItems     = this.itemIndex.getByFilter(subDb.resolvedDb.name, filters);
+        }
       }
     }
 
@@ -411,9 +416,11 @@ export class CommandResolver {
       }
 
       case 'item_alias': {
-        // 항목 별칭 → 전체 이름으로 치환, contains로 부분 매칭
+        // contains 필터에서는 원래 검색어가 더 정확 (예: "2차" → "2차 스프린트" 매칭)
+        // equals 등 정확 매칭에서만 전체 이름으로 치환
         const safeOp = (cond.op && cond.op !== 'date_range') ? cond.op : 'contains';
-        return { prop: cond.prop, value: resolves, op: safeOp };
+        const useOriginal = safeOp === 'contains' && cond.value;
+        return { prop: cond.prop, value: useOriginal ? cond.value! : resolves, op: safeOp };
       }
 
       default: {

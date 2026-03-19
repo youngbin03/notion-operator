@@ -50,6 +50,7 @@ export function ExpandedPanel({
   onSettings,
   onBulkAcceptToasts,
   onRetry,
+  onNewRecording,
   isPaused,
   onPause,
   onResume,
@@ -76,6 +77,7 @@ export function ExpandedPanel({
   onSettings:      () => void;
   onBulkAcceptToasts: (ids: string[]) => void;
   onRetry?:        () => void;
+  onNewRecording?: () => void;
   isPaused?: boolean;
   onPause?: () => void;
   onResume?: () => void;
@@ -154,6 +156,21 @@ export function ExpandedPanel({
 
         <div className="flex items-center gap-1">
           <NotionConnect />
+          {onNewRecording && (isRecording || segments.length > 0) && (
+            <button
+              onClick={onNewRecording}
+              className="h-7 w-7 flex items-center justify-center rounded-md
+                         text-[#9b9a97] hover:bg-[#f7f6f3] dark:hover:bg-[#252525]
+                         hover:text-[#37352f] dark:hover:text-[#ffffffcf] transition-colors"
+              title="새로 시작"
+            >
+              <svg width="14" height="14" viewBox="0 0 14 14" fill="none">
+                <path d="M2.5 7a4.5 4.5 0 018.1-2.7M11.5 7a4.5 4.5 0 01-8.1 2.7" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round"/>
+                <path d="M10.6 2v2.3H8.3" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round"/>
+                <path d="M3.4 12v-2.3H5.7" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round"/>
+              </svg>
+            </button>
+          )}
           <button
             onClick={onSettings}
             className="h-7 w-7 flex items-center justify-center rounded-md
